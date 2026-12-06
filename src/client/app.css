@@ -135,8 +135,6 @@ form.busy .btn.primary { opacity: .7; }
 .hero { position: relative; z-index: 5; padding: 88px 0 64px; text-align: center; isolation: isolate; }
 .hero-art { position: absolute; inset: 0; z-index: -1;
   background:
-    radial-gradient(40rem 22rem at 18% 10%, color-mix(in oklab, var(--accent) 22%, transparent), transparent 70%),
-    radial-gradient(36rem 24rem at 85% 0%, color-mix(in oklab, var(--accent) 14%, #f4b860 10%), transparent 70%),
     radial-gradient(circle at 1px 1px, color-mix(in oklab, var(--ink) 9%, transparent) 1px, transparent 0) 0 0 / 22px 22px;
   mask-image: linear-gradient(to bottom, black 55%, transparent); -webkit-mask-image: linear-gradient(to bottom, black 55%, transparent); }
 .hero h1 { margin-bottom: 28px; }
@@ -170,7 +168,7 @@ form.busy .btn.primary { opacity: .7; }
 .pop-t .muted { font-size: .9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pop-list .icon { color: var(--muted); }
 
-.help-card { margin-top: 64px; display: flex; align-items: center; gap: 20px; padding: 28px 32px; border-radius: 22px; background: linear-gradient(135deg, var(--accent-softer), var(--surface)); border: 1px solid color-mix(in oklab, var(--accent) 20%, var(--line)); }
+.help-card { margin-top: 64px; display: flex; align-items: center; gap: 20px; padding: 28px 32px; border-radius: 22px; background: var(--accent-softer); border: 1px solid color-mix(in oklab, var(--accent) 20%, var(--line)); }
 .help-card h2 { margin: 0; }
 .help-card p { margin: 0; }
 .help-card > div { flex: 1; }
