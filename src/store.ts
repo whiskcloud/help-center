@@ -1,8 +1,9 @@
 //purity:shell
 import { randomBytes } from "node:crypto";
-import { hashKey, isKeyShape, keyFromBytes, shownPrefix } from "./apirules.js";
+import { hashKey, keyFromBytes, matching, shownPrefix } from "./apirules.js";
+import type { TransactionSql } from "postgres";
 import { sql, type Sql } from "./db.js";
-import { isPublished, looserQuery, markers, renames, type Article, type ArticleCard, type ArticleInput, type Category, type CategoryInput, type Settings, type Viewer } from "./model.js";
+import { isPublished, markers, type Article, type ArticleCard, type ArticleInput, type Category, type CategoryInput, type Settings, type Viewer } from "./model.js";
 
 export const settings = async (): Promise<Settings> => {
   const [s] = await sql<Settings[]>`select site_name, greeting, accent, logo_id, contact_email, contact_on from settings where id = 1`;
@@ -33,12 +34,10 @@ export const cards = (v: Viewer) =>
 export const popular = (v: Viewer, n: number) =>
   sql<ArticleCard[]>`select ${cardColumns} from articles a where ${readable(v)} and a.status = 'published' order by a.views desc, a.id limit ${n}`;
 
-export const articleBySlug = async (slug: string): Promise<Article | { redirect: string } | undefined> => {
-  const [a] = await sql<Article[]>`select ${cardColumns}, a.body from articles a where a.slug = ${slug}`;
-  if (a) return a;
-  const [r] = await sql<{ slug: string }[]>`select a.slug from slug_redirects r join articles a on a.id = r.article_id where r.slug = ${slug}`;
-  return r ? { redirect: r.slug } : undefined;
-};
+export const ownSlug = async (slug: string): Promise<Article | undefined> => (await sql<Article[]>`select ${cardColumns}, a.body from articles a where a.slug = ${slug}`)[0];
+
+export const redirectedSlug = async (slug: string): Promise<{ slug: string } | undefined> =>
+  (await sql<{ slug: string }[]>`select a.slug from slug_redirects r join articles a on a.id = r.article_id where r.slug = ${slug}`)[0];
 
 export const articleById = async (id: number): Promise<Article | undefined> =>
   (await sql<Article[]>`select ${cardColumns}, a.body from articles a where a.id = ${id}`)[0];
@@ -51,7 +50,7 @@ export type Hit = Readonly<{ id: number; slug: string; title: string; summary: s
 
 const snippetOptions = `StartSel=${markers.start}, StopSel=${markers.stop}, MaxWords=22, MinWords=10, MaxFragments=1, FragmentDelimiter=" … "`;
 
-const ftsSearch = (v: Viewer, query: string, limit: number) =>
+export const ftsSearch = (v: Viewer, query: string, limit: number) =>
   sql<Hit[]>`
     select a.id, a.slug, a.title, a.summary, c.name as category,
            ts_headline('english', a.body_text, q, ${snippetOptions}) as snippet
@@ -60,25 +59,14 @@ const ftsSearch = (v: Viewer, query: string, limit: number) =>
     order by ts_rank_cd(a.search, q, 1) desc, a.views desc limit ${limit}`;
 
 let trigrams: Promise<boolean> | undefined;
-const hasTrigrams = () => (trigrams ??= sql`select 1 from pg_extension where extname = 'pg_trgm'`.then((r) => r.length > 0, () => false));
+export const hasTrigrams = () => (trigrams ??= sql`select 1 from pg_extension where extname = 'pg_trgm'`.then((r) => r.length > 0, () => false));
 
-const fuzzySearch = (v: Viewer, text: string, limit: number) =>
+export const fuzzySearch = (v: Viewer, text: string, limit: number) =>
   sql<Hit[]>`
     select a.id, a.slug, a.title, a.summary, c.name as category, left(a.body_text, 160) as snippet
     from articles a left join categories c on c.id = a.category_id
     where ${readable(v)} and a.status = 'published' and word_similarity(${text}, a.title) > 0.35
     order by word_similarity(${text}, a.title) desc limit ${limit}`;
-
-export const search = async (v: Viewer, all: string, any: string, text: string, limit = 8): Promise<readonly Hit[]> => {
-  if (!all) return [];
-  const exact = await ftsSearch(v, all, limit);
-  if (exact.length) return exact;
-  const looser = looserQuery(all, any);
-  const loose = looser ? await ftsSearch(v, looser, limit) : [];
-  if (loose.length) return loose;
-  const fuzzy = await hasTrigrams();
-  return fuzzy ? fuzzySearch(v, text, limit) : [];
-};
 
 export const logSearch = (query: string, results: number) => sql`insert into searches (query, results) values (${query}, ${results})`;
 
@@ -140,25 +128,23 @@ export const createArticle = async (a: ArticleInput, text: string, author: Viewe
   return row.id;
 };
 
-export const updateArticle = (id: number, a: ArticleInput, text: string, editor: Viewer) =>
-  sql.begin(async (tx) => {
-    const [old] = await tx<{ slug: string; category_id: number | null }[]>`select slug, category_id from articles where id = ${id} for update`;
-    if (!old) return false;
-    const renamed = renames(old, a);
-    if (renamed) {
-      await tx`delete from slug_redirects where slug = ${a.slug}`;
-      await tx`insert into slug_redirects (slug, article_id) values (${old.slug}, ${id}) on conflict (slug) do update set article_id = excluded.article_id`;
-    }
-    const moved = old.category_id !== a.category_id;
-    await tx`
-      update articles set category_id = ${a.category_id}, slug = ${a.slug}, title = ${a.title}, summary = ${a.summary}, body = ${a.body},
-        body_text = ${text}, status = ${a.status}, visibility = ${a.visibility}, author_id = ${editor.userId ?? null}, author_name = ${editor.name},
-        published_at = case when ${a.status} = 'published' then coalesce(published_at, now()) else null end,
-        position = case when ${moved} then coalesce((select max(position) + 1 from articles where category_id is not distinct from ${a.category_id}), 0) else position end,
-        updated_at = now()
-      where id = ${id}`;
-    return true;
-  });
+export const transaction = <T>(fn: (tx: TransactionSql) => Promise<T>) => sql.begin(fn) as Promise<T>;
+
+export const lockedArticle = async (tx: TransactionSql, id: number): Promise<{ slug: string; category_id: number | null } | undefined> =>
+  (await tx<{ slug: string; category_id: number | null }[]>`select slug, category_id from articles where id = ${id} for update`)[0];
+
+export const moveRedirect = async (tx: TransactionSql, from: string, to: string, id: number) => {
+  await tx`delete from slug_redirects where slug = ${to}`;
+  await tx`insert into slug_redirects (slug, article_id) values (${from}, ${id}) on conflict (slug) do update set article_id = excluded.article_id`;
+};
+
+export const writeArticle = (tx: TransactionSql, id: number, a: ArticleInput, text: string, editor: Viewer, moved: boolean) => tx`
+  update articles set category_id = ${a.category_id}, slug = ${a.slug}, title = ${a.title}, summary = ${a.summary}, body = ${a.body},
+    body_text = ${text}, status = ${a.status}, visibility = ${a.visibility}, author_id = ${editor.userId ?? null}, author_name = ${editor.name},
+    published_at = case when ${a.status} = 'published' then coalesce(published_at, now()) else null end,
+    position = case when ${moved} then coalesce((select max(position) + 1 from articles where category_id is not distinct from ${a.category_id}), 0) else position end,
+    updated_at = now()
+  where id = ${id}`;
 
 export const deleteArticle = (id: number) => sql`delete from articles where id = ${id}`;
 
@@ -242,15 +228,11 @@ export const createKey = async (label: string, by: string): Promise<string> => {
   return key;
 };
 
-export const keyFor = async (key: string): Promise<ApiKey | undefined> => {
-  const shaped = isKeyShape(key);
-  return shaped
-    ? (
-        await sql<ApiKey[]>`update api_keys set last_used_at = now() where hash = ${hashKey(key)} and revoked_at is null
-                            returning id, label, prefix, created_by, created_at, last_used_at, revoked_at`
-      )[0]
-    : undefined;
-};
+export const keyByHash = async (hash: string): Promise<ApiKey | undefined> =>
+  (
+    await sql<ApiKey[]>`update api_keys set last_used_at = now() where hash = ${hash} and revoked_at is null
+                        returning id, label, prefix, created_by, created_at, last_used_at, revoked_at`
+  )[0];
 
 export const apiKeys = () =>
   sql<ApiKey[]>`select id, label, prefix, created_by, created_at, last_used_at, revoked_at from api_keys order by revoked_at nulls first, id desc limit 100`;
@@ -258,18 +240,18 @@ export const apiKeys = () =>
 export const revokeKey = async (id: number): Promise<string | undefined> =>
   (await sql<{ label: string }[]>`update api_keys set revoked_at = now() where id = ${id} and revoked_at is null returning label`)[0]?.label;
 
-export const messagesPage = (status: "open" | "done" | undefined, limit: number, offset: number) =>
+export const messagesPage = (status: "open" | "done" | undefined, take: number, offset: number) =>
   sql<Message[]>`select m.*, a.title as article_title, a.slug as article_slug from messages m left join articles a on a.id = m.article_id
-                 where ${status ? sql`m.status = ${status}` : sql`true`} order by m.created_at desc, m.id desc limit ${limit + 1} offset ${offset}`;
+                 where ${matching(status, (wanted) => sql`m.status = ${wanted}`, sql`true`)} order by m.created_at desc, m.id desc limit ${take} offset ${offset}`;
 
 export type Feedback = Readonly<{ id: number; article_id: number; slug: string; title: string; helpful: boolean; comment: string; created_at: Date }>;
 
-export const feedbackPage = (f: Readonly<{ article_id?: number; helpful?: boolean; comments: boolean }>, limit: number, offset: number) =>
+export const feedbackPage = (f: Readonly<{ article_id?: number; helpful?: boolean; comments: boolean }>, take: number, offset: number) =>
   sql<Feedback[]>`
     select f.id, f.article_id, a.slug, a.title, f.helpful, f.comment, f.created_at from feedback f join articles a on a.id = f.article_id
-    where ${f.article_id === undefined ? sql`true` : sql`f.article_id = ${f.article_id}`}
-      and ${f.helpful === undefined ? sql`true` : sql`f.helpful = ${f.helpful}`}
+    where ${matching(f.article_id, (id) => sql`f.article_id = ${id}`, sql`true`)}
+      and ${matching(f.helpful, (helpful) => sql`f.helpful = ${helpful}`, sql`true`)}
       and ${f.comments ? sql`f.comment <> ''` : sql`true`}
-    order by f.created_at desc, f.id desc limit ${limit + 1} offset ${offset}`;
+    order by f.created_at desc, f.id desc limit ${take} offset ${offset}`;
 
 export type { Sql };

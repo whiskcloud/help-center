@@ -3,6 +3,9 @@ import { randomBytes } from "node:crypto";
 import { Inngest } from "inngest";
 import pino from "pino";
 import { devRoute } from "./input.js";
+import { apiMessage, appApiRequest, appApiUrl, isDevStub, methodFor, queueReady, WhiskError, type ApiError } from "./whiskRules.js";
+
+export type { ApiError, Identity } from "./whiskRules.js";
 
 export const env = (name: string, fallback?: string): string => {
   const v = process.env[name] ?? fallback;
@@ -12,54 +15,14 @@ export const env = (name: string, fallback?: string): string => {
 
 export const log = pino({ level: process.env.LOG_LEVEL ?? "info", base: { app: process.env.WHISK_APP_NAME } });
 
-export type Identity = Readonly<{
-  audience: "anonymous" | "team" | "customer" | "service";
-  userId?: string;
-  email?: string;
-  name?: string;
-  groups: readonly string[];
-  roles: readonly string[];
-  requestId: string;
-}>;
-
-const list = (v: string | undefined) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-
-export const identity = (h: (name: string) => string | undefined): Identity => ({
-  audience: (h("x-whisk-audience") as Identity["audience"]) ?? "anonymous",
-  userId: h("x-whisk-user-id"),
-  email: h("x-whisk-email"),
-  name: h("x-whisk-name"),
-  groups: list(h("x-whisk-groups")),
-  roles: list(h("x-whisk-roles")),
-  requestId: h("x-whisk-request-id") ?? "",
-});
-
-const appApi = (path: string) => env("WHISK_QUEUE_URL").replace(/\/events$/, "") + path;
-
-export type ApiError = { code: string; message: string; fix?: string };
-
-class WhiskError extends Error {
-  constructor(
-    message: string,
-    readonly api: ApiError | undefined,
-  ) {
-    super(message);
-  }
-}
-
 const deadline = (ms: number) => AbortSignal.timeout(ms);
 
-export const whiskApi = async <T>(path: string, body?: unknown, method = body === undefined ? "GET" : "POST"): Promise<T> => {
+export const whiskApi = async <T>(path: string, body?: unknown, method = methodFor(body)): Promise<T> => {
   const local = devStub();
   if (local) return (await devApi(path, body, method)) as T;
-  const res = await fetch(appApi(path), {
-    method,
-    headers: { "content-type": "application/json", authorization: `Bearer ${env("WHISK_SERVICE_TOKEN")}` },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: deadline(15_000),
-  });
+  const res = await fetch(appApiUrl(env("WHISK_QUEUE_URL"), path), { ...appApiRequest(env("WHISK_SERVICE_TOKEN"), body, method), signal: deadline(15_000) });
   const json = (await res.json().catch(() => ({}))) as { error?: ApiError };
-  if (!res.ok) throw new WhiskError(json.error?.message ?? `Whisk API ${res.status}`, json.error);
+  if (!res.ok) throw new WhiskError(apiMessage(json.error, res.status), json.error);
   return json as T;
 };
 
@@ -72,8 +35,7 @@ export const inngest = new Inngest({
   logger: log,
 });
 
-export const queueAvailable = () =>
-  !!process.env.WHISK_QUEUE_URL && !!process.env.WHISK_SERVICE_TOKEN && !(process.env.WHISK_ENV ?? "").startsWith("preview:");
+export const queueAvailable = () => queueReady(process.env.WHISK_QUEUE_URL, process.env.WHISK_SERVICE_TOKEN, process.env.WHISK_ENV);
 
 export const enqueue = async (name: string, data: unknown, dedupeKey?: string): Promise<void> => {
   const res = await fetch(env("WHISK_QUEUE_URL"), {
@@ -85,7 +47,7 @@ export const enqueue = async (name: string, data: unknown, dedupeKey?: string): 
   if (!res.ok) throw new Error(`enqueue ${name}: ${res.status} ${await res.text()}`);
 };
 
-export const devStub = () => process.env.WHISK_DEV === "1" && !process.env.WHISK_QUEUE_URL;
+export const devStub = () => isDevStub(process.env.WHISK_DEV, process.env.WHISK_QUEUE_URL);
 const devBase = () => process.env.WHISK_PUBLIC_URL ?? "";
 
 const devApi = async (path: string, body: unknown, method: string): Promise<unknown> => {

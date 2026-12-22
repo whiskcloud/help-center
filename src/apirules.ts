@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { rowId } from "./input.js";
 import { checkArticle, checkCategory, dailySeries, uniqueSlug, type ArticleInput, type CategoryInput, type Status, type Visibility } from "./model.js";
 import type { Insights, TeamArticle } from "./store.js";
 
@@ -42,6 +43,10 @@ export const pageOf = <T>(items: readonly T[], p: Page): Readonly<{ items: reado
   items: items.slice(p.offset, p.offset + p.limit),
   next_offset: p.offset + p.limit < items.length ? p.offset + p.limit : null,
 });
+
+export const oneMore = (p: Page) => p.limit + 1;
+
+export const matching = <T, F>(value: T | undefined, only: (value: T) => F, any: F): F => (value === undefined ? any : only(value));
 
 export const pageOfFetched = <T>(rows: readonly T[], p: Page) => ({ items: rows.slice(0, p.limit), next_offset: rows.length > p.limit ? p.offset + p.limit : null });
 
@@ -164,8 +169,8 @@ export const requestStatusFrom = (v: unknown, where: "query" | "body"): Result<R
 export type FeedbackFilter = Readonly<{ article_id?: number; helpful?: boolean; comments: boolean }>;
 
 export const feedbackFilterFrom = (q: Readonly<Record<string, string | undefined>>): Result<FeedbackFilter> => {
-  const id = q.article_id ? Number(q.article_id) : undefined;
-  if (id !== undefined && !(Number.isInteger(id) && id > 0)) return fail(400, "ARTICLE_INVALID", "article_id must be an article's id.", "GET /api/v1/articles lists them.");
+  const id = q.article_id ? rowId(q.article_id) : undefined;
+  if (id === 0) return fail(400, "ARTICLE_INVALID", "article_id must be an article's id.", "GET /api/v1/articles lists them.");
   const helpful = q.helpful === undefined || q.helpful === "" ? undefined : q.helpful === "true" || q.helpful === "yes" ? true : q.helpful === "false" || q.helpful === "no" ? false : null;
   if (helpful === null) return fail(400, "HELPFUL_INVALID", "helpful must be true or false.", "Send ?helpful=false for the votes that said no.");
   return ok({ article_id: id, helpful, comments: q.comments === "true" || q.comments === "1" });

@@ -40,6 +40,14 @@ export const saidYes = (helpful: string | undefined) => helpful === "yes";
 
 export const isDirty = (flag: string | undefined) => flag === "1";
 
+export const savesForm = (e: Press, attached: boolean) => isShortcut(e, "s") && attached;
+
+export const losesWork = (dirty: string | undefined, attached: boolean) => isDirty(dirty) && attached;
+
+export const keepsStatus = (published: boolean) => `button[name=status][value=${published ? "published" : "draft"}]`;
+
+export const grownHeight = (scrollHeight: number) => `${Math.max(420, scrollHeight + 4)}px`;
+
 export const slugOf = (t: string) =>
   t
     .normalize("NFKD")

@@ -1,22 +1,7 @@
 //purity:shell
-import {
-  batch,
-  challengeIn,
-  focusesSearch,
-  hex,
-  isDirty,
-  isHtml,
-  isNewQuery,
-  isQuery,
-  isShortcut,
-  mayBeChallenge,
-  saidYes,
-  searchKey,
-  slugOf,
-  solutionOf,
-  wrapIndex,
-  type Challenge,
-} from "./decide.js";
+import { focusesSearch, grownHeight, keepsStatus, losesWork, savesForm, searchKey, slugOf, wrapIndex, saidYes } from "./decide.js";
+import { ask, post, settle, submit, upload, type Net, type Search } from "./flow.js";
+import { resultList, type Drawn } from "./results.js";
 
 const $ = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T & Element>(sel) as (T & HTMLElement) | null;
 const $$ = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => Array.from(root.querySelectorAll<T & Element>(sel)) as (T & HTMLElement)[];
@@ -34,27 +19,15 @@ const debounce = <A extends unknown[]>(ms: number, fn: (...a: A) => void) => {
   };
 };
 
-const solve = async (ch: Challenge, start = 0): Promise<string | undefined> => {
-  const numbers = batch(start, ch.maxnumber);
-  if (!numbers.length) return undefined;
-  const enc = new TextEncoder();
-  const hashes = await Promise.all(numbers.map((n) => crypto.subtle.digest("SHA-256", enc.encode(ch.salt + n))));
-  return solutionOf(ch, numbers, hashes.map(hex)) ?? solve(ch, start + numbers.length);
-};
-
-const challengeOf = async (res: Response): Promise<Challenge | undefined> => {
-  const possible = mayBeChallenge(res.ok, res.headers.get("content-type"));
-  if (!possible) return undefined;
-  return challengeIn(await res.clone().json().catch(() => ({})));
-};
-
-export const post = async (url: string, body: FormData | string, headers: Record<string, string> = {}): Promise<Response> => {
-  const send = (extra: Record<string, string> = {}) => fetch(url, { method: "POST", body, credentials: "same-origin", headers: { ...headers, ...extra } });
-  const first = await send();
-  const ch = await challengeOf(first);
-  if (!ch) return first;
-  const solution = await solve(ch);
-  return solution ? send({ "X-Altcha": solution }) : first;
+const net: Net = {
+  fetch: (url, init) => fetch(url, init),
+  digest: (text) => crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
+  all: Promise.all.bind(Promise),
+  form: (entries) => {
+    const body = new FormData();
+    entries.forEach(([name, value]) => body.append(name, value));
+    return body;
+  },
 };
 
 const showPage = async (res: Response) => {
@@ -72,38 +45,29 @@ const toast = (text: string) => {
   setTimeout(() => t.remove(), 4000);
 };
 
-const errorText = async (res: Response) => {
-  const body = await res.json().catch(() => ({}));
-  return body?.error?.message ?? "Something went wrong. Try again.";
-};
-
 const busy = (form: HTMLFormElement, buttons: readonly HTMLButtonElement[], on: boolean) => {
   buttons.forEach((b) => b.toggleAttribute("disabled", on));
   form.classList.toggle("busy", on);
 };
 
-const submitForm = async (form: HTMLFormElement, submitter: HTMLElement | null) => {
-  const confirmText = submitter?.dataset.confirm;
-  const refused = confirmText ? !confirm(confirmText) : false;
-  if (refused) return;
-  const overrides = submitter?.hasAttribute("formaction");
-  const action = overrides ? (submitter as HTMLButtonElement).formAction : form.action;
-  const body = new FormData(form, submitter as HTMLButtonElement | null);
-  const buttons = $$<HTMLButtonElement>("button", form);
-  busy(form, buttons, true);
-  try {
-    const res = await post(action, body);
-    form.setAttribute("data-dirty", "");
-    if (res.redirected) return location.assign(res.url);
-    const page = isHtml(res.headers.get("content-type"));
-    if (page) return showPage(res);
-    if (!res.ok) toast(await errorText(res));
-  } catch {
-    toast("Couldn't reach the server. Check your connection and try again.");
-  } finally {
-    busy(form, buttons, false);
-  }
-};
+const submitForm = (form: HTMLFormElement, submitter: HTMLElement | null) =>
+  submit(
+    {
+      confirm: (text) => confirm(text),
+      prepare: () => {
+        const overrides = submitter?.hasAttribute("formaction");
+        const action = overrides ? (submitter as HTMLButtonElement).formAction : form.action;
+        const body = new FormData(form, submitter as HTMLButtonElement | null);
+        const buttons = $$<HTMLButtonElement>("button", form);
+        return { send: () => post(net, action, body), busy: (on) => busy(form, buttons, on) };
+      },
+      clean: () => form.setAttribute("data-dirty", ""),
+      go: (url) => location.assign(url),
+      show: showPage,
+      toast,
+    },
+    submitter?.dataset.confirm,
+  );
 
 const wirePosts = () =>
   $$<HTMLFormElement>("form[data-post]").forEach((form) => {
@@ -124,10 +88,7 @@ document.addEventListener("click", (e) => {
   submitForm(form, b);
 });
 
-type Seg = [string, boolean];
-type Hit = { slug: string; title: Seg[]; snippet: Seg[]; category: string | null };
-
-const marked = (segs: Seg[]) => segs.map(([t, hit]) => (hit ? el("mark", {}, t) : document.createTextNode(t)));
+const draw = (d: Drawn): Node | string => d.text ?? el(d.tag, d.attributes, ...d.kids.map(draw));
 
 const wireSearch = () =>
   $$<HTMLFormElement>("form[data-search]").forEach((form) => {
@@ -148,42 +109,22 @@ const wireSearch = () =>
       panel.toggleAttribute("hidden", true);
       input.setAttribute("aria-expanded", "false");
     };
-    const show = (q: string, hits: Hit[]) => {
-      const items = hits.map((h) =>
-        el(
-          "a",
-          { class: "result", href: `/a/${h.slug}`, role: "option" },
-          ...(h.category ? [el("span", { class: "eyebrow" }, h.category)] : []),
-          el("b", {}, ...marked(h.title)),
-          el("span", { class: "snippet" }, ...marked(h.snippet)),
-        ),
-      );
-      const foot = hits.length
-        ? el("a", { class: "all", href: `/search?q=${encodeURIComponent(q)}` }, `See all results for “${q}”`)
-        : el("div", { class: "none" }, el("b", {}, "Nothing found"), el("a", { href: `/contact?q=${encodeURIComponent(q)}` }, "Ask us"));
-      panel.replaceChildren(...items, foot);
-      panel.toggleAttribute("hidden", false);
-      input.setAttribute("aria-expanded", "true");
+    const search: Search = {
+      fetch: net.fetch,
+      value: () => input.value,
+      show: (q, hits) => {
+        panel.replaceChildren(...resultList(q, hits).map(draw));
+        panel.toggleAttribute("hidden", false);
+        input.setAttribute("aria-expanded", "true");
+      },
     };
-    const ask = async (q: string, log: boolean) => {
-      const res = await fetch(`/api/search?q=${encodeURIComponent(q)}${log ? "&log=1" : ""}`, { credentials: "same-origin" }).catch(() => undefined);
-      if (!res?.ok) return;
-      const body = (await res.json()) as { results: Hit[] };
-      const current = isQuery(input.value, q);
-      if (current) show(q, body.results);
-    };
-    const live = debounce(120, (q: string) => (q ? ask(q, false) : close()));
-    const settle = debounce(1500, (q: string) => {
-      const unlogged = isNewQuery(q, form.getAttribute("data-logged"));
-      if (!unlogged) return;
-      form.setAttribute("data-logged", q);
-      ask(q, true);
-    });
+    const live = debounce(120, (q: string) => (q ? ask(search, q, false) : close()));
+    const later = debounce(1500, (q: string) => settle(search, q, form.getAttribute("data-logged"), (asked) => form.setAttribute("data-logged", asked)));
 
     input.addEventListener("input", () => {
       const q = input.value.trim();
       live(q);
-      settle(q);
+      later(q);
     });
     input.addEventListener("focus", () => input.value.trim() && live(input.value.trim()));
     input.addEventListener("keydown", (e) => {
@@ -213,6 +154,10 @@ document.addEventListener("keydown", (e) => {
   input.select();
 });
 
+const sent = (ok: boolean | undefined) => {
+  if (!ok) toast("Your vote didn't go through. Try again later.");
+};
+
 const wireArticle = () => {
   const article = $("[data-article]");
   if (!article || article.dataset.wired) return;
@@ -236,25 +181,27 @@ const wireArticle = () => {
 
   const vote = $("[data-vote]");
   if (!vote) return;
-  const ask = $(".vote-ask", vote)!;
+  const asking = $(".vote-ask", vote)!;
   const more = $<HTMLFormElement>(".vote-more", vote)!;
   const done = $(".vote-done", vote)!;
-  const send = async (helpful: "yes" | "no", comment = "") => {
-    const body = new FormData();
-    body.append("article", vote.dataset.vote ?? "");
-    body.append("helpful", helpful);
-    body.append("comment", comment);
-    ask.toggleAttribute("hidden", true);
+  const send = (helpful: "yes" | "no", comment = "") => {
+    const body = net.form([
+      ["article", vote.dataset.vote ?? ""],
+      ["helpful", helpful],
+      ["comment", comment],
+    ]);
+    asking.toggleAttribute("hidden", true);
     more.toggleAttribute("hidden", true);
     done.toggleAttribute("hidden", false);
-    const res = await post("/feedback", body).catch(() => undefined);
-    if (!res?.ok) toast("Your vote didn't go through. Try again later.");
+    return post(net, "/feedback", body)
+      .catch(() => undefined)
+      .then((res) => sent(res?.ok));
   };
   $$<HTMLButtonElement>("[data-helpful]", vote).forEach((b) =>
     b.addEventListener("click", () => {
       const yes = saidYes(b.dataset.helpful);
       if (yes) return send("yes");
-      ask.toggleAttribute("hidden", true);
+      asking.toggleAttribute("hidden", true);
       more.toggleAttribute("hidden", false);
       $<HTMLTextAreaElement>("textarea", more)?.focus();
     }),
@@ -266,17 +213,7 @@ const wireArticle = () => {
   $("[data-skip]", more)?.addEventListener("click", () => send("no"));
 };
 
-const upload = async (file: File): Promise<string> => {
-  const res = await post("/team/uploads", JSON.stringify({ filename: file.name, content_type: file.type }), { "content-type": "application/json" });
-  if (!res.ok) throw new Error(await errorText(res));
-  const up = (await res.json()) as { id: string; url: string; fields: Record<string, string> };
-  const body = new FormData();
-  Object.entries(up.fields).forEach(([k, v]) => body.append(k, v));
-  body.append("file", file);
-  const put = await fetch(up.url, { method: "POST", body });
-  if (!put.ok) throw new Error("The image didn't upload. Try a smaller one.");
-  return up.id;
-};
+const sendImage = (file: File) => upload(net, file);
 
 type EditorModule = { mount: (form: HTMLFormElement, hooks: { changed: () => void; upload: (file: File) => Promise<string>; toast: (text: string) => void }) => unknown };
 
@@ -297,7 +234,7 @@ const wireEditor = () => {
   const title = $<HTMLInputElement>("input[name=title]", form)!;
   const slug = $<HTMLInputElement>("[data-slug]", form)!;
   const state = $("[data-save-state]", form);
-  slug.toggleAttribute("data-touched", slug.value !== "");
+  slug.toggleAttribute("data-touched", !!slug.value);
 
   const changed = () => {
     form.setAttribute("data-dirty", "1");
@@ -305,7 +242,7 @@ const wireEditor = () => {
   };
   const grow = () => {
     ta.style.setProperty("height", "auto");
-    ta.style.setProperty("height", `${Math.max(420, ta.scrollHeight + 4)}px`);
+    ta.style.setProperty("height", grownHeight(ta.scrollHeight));
   };
   grow();
 
@@ -321,21 +258,21 @@ const wireEditor = () => {
   $$("select", form).forEach((s) => s.addEventListener("change", changed));
 
   document.addEventListener("keydown", (e) => {
-    const saving = isShortcut(e, "s") && document.contains(form);
+    const saving = savesForm(e, document.contains(form));
     if (!saving) return;
     e.preventDefault();
     const published = $(".pill.published", form);
-    const keep = $<HTMLButtonElement>(`button[name=status][value=${published ? "published" : "draft"}]`, form);
+    const keep = $<HTMLButtonElement>(keepsStatus(!!published), form);
     form.requestSubmit(keep ?? undefined);
   });
   window.addEventListener("beforeunload", (e) => {
-    const unsaved = isDirty(form.dataset.dirty) && document.contains(form);
+    const unsaved = losesWork(form.dataset.dirty, document.contains(form));
     if (unsaved) e.preventDefault();
   });
 
   if (form.dataset.editorJs)
     loadEditor(form.dataset.editorJs)
-      .then((m) => m.mount(form, { changed, upload, toast }))
+      .then((m) => m.mount(form, { changed, upload: sendImage, toast }))
       .catch((err: Error) => toast(err.message));
 };
 
@@ -358,15 +295,15 @@ const wireSettings = () => {
     const show = (src?: string) => $(".logo-preview", logo)!.replaceChildren(src ? el("img", { src, height: "48", alt: "" }) : "");
     $("[data-logo-pick]", logo)?.addEventListener("click", () => input?.click());
     $("[data-logo-clear]", logo)?.addEventListener("click", () => ((id.value = ""), show()));
-    input?.addEventListener("change", async () => {
+    input?.addEventListener("change", () => {
       const file = input.files?.[0];
       if (!file) return;
-      try {
-        id.value = await upload(file);
-        show(URL.createObjectURL(file));
-      } catch (err) {
-        toast((err as Error).message);
-      }
+      return sendImage(file)
+        .then((uploaded) => {
+          id.value = uploaded;
+          show(URL.createObjectURL(file));
+        })
+        .catch((err: Error) => toast(err.message));
     });
   }
 };
@@ -375,16 +312,14 @@ const wireCopy = () =>
   $$<HTMLButtonElement>("[data-copy]").forEach((b) => {
     if (b.dataset.wired) return;
     b.setAttribute("data-wired", "1");
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", () => {
       const input = document.getElementById(b.dataset.copy ?? "") as HTMLInputElement | null;
       if (!input) return;
       input.select();
-      try {
-        await navigator.clipboard.writeText(input.value);
-        toast("Copied");
-      } catch {
-        toast("Select the key and copy it yourself.");
-      }
+      return Promise.resolve()
+        .then(() => navigator.clipboard.writeText(input.value))
+        .then(() => toast("Copied"))
+        .catch(() => toast("Select the key and copy it yourself."));
     });
     $<HTMLInputElement>("[data-select]")?.addEventListener("focus", (e) => (e.target as HTMLInputElement).select());
   });

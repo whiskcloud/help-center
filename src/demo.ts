@@ -1,12 +1,12 @@
 //purity:shell
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import { html } from "hono/html";
 import { sql } from "./db.js";
-import { guestIdentity } from "./model.js";
+import { guestIdentity, oneDaySeconds } from "./model.js";
 import { seed } from "./seed.js";
-import { icon } from "./views/icons.js";
-import { inngest, log, type Identity } from "./whisk.js";
+import { demoBar } from "./views/demo.js";
+import { inngest, log } from "./whisk.js";
+import type { Identity } from "./whiskRules.js";
 
 export const on = process.env.DEMO === "1";
 
@@ -17,27 +17,13 @@ export const guest = (c: Context): Identity | undefined =>
 
 export const banner = (c: Context) => {
   if (!on) return "";
-  const isGuest = !!guest(c);
-  return html`<div class="demo-bar"><div class="wrap spread">
-    <span>${icon("sparkle", 16)} <b>Demo</b> <span class="muted">Resets every night</span></span>
-    ${isGuest
-      ? html`<span class="row"><span class="badge">Guest editor</span><a class="btn small ghost" href="/demo/leave">Leave demo</a></span>`
-      : html`<form method="post" action="/demo/start" data-post><button class="btn small primary" type="submit">${icon("eye", 16)} Look around</button></form>`}
-  </div></div>`;
+  return demoBar(!!guest(c));
 };
-
-export const landing = () => html`
-<div class="wrap narrow done-page">
-  <span class="done-mark">${icon("edit", 28)}</span>
-  <h1>Edit this help center</h1>
-  <p class="lead">Write articles, see what people search for, answer messages.</p>
-  <form method="post" action="/demo/start" data-post><button class="btn primary big" type="submit">${icon("eye")} Look around</button></form>
-</div>`;
 
 export const routes = (app: Hono) => {
   if (!on) return;
   app.post("/demo/start", (c) => {
-    setCookie(c, cookie, "1", { httpOnly: true, secure: true, sameSite: "Lax", path: "/", maxAge: 60 * 60 * 24 });
+    setCookie(c, cookie, "1", { httpOnly: true, secure: true, sameSite: "Lax", path: "/", maxAge: oneDaySeconds });
     return c.redirect("/team", 303);
   });
   app.get("/demo/leave", (c) => {

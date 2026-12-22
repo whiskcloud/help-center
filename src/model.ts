@@ -1,5 +1,5 @@
 import type { TeamArticle } from "./store.js";
-import type { Identity } from "./whisk.js";
+import type { Identity } from "./whiskRules.js";
 
 export type Settings = Readonly<{
   site_name: string;
@@ -73,6 +73,8 @@ export const stockedCategory = <C extends Readonly<{ slug: string; articles: num
   const found = cats.find((x) => x.slug === slug);
   return found && found.articles !== 0 ? found : undefined;
 };
+
+export const oneDaySeconds = 86_400;
 
 export const guestIdentity = (cookie: string | undefined, audience: string | undefined, requestId: string | undefined): Identity | undefined => {
   if (cookie !== "1" || audience === "team") return undefined;

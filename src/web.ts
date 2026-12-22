@@ -1,17 +1,15 @@
 //purity:shell
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import type { Context } from "hono";
+import type { Context, MiddlewareHandler } from "hono";
+import { cacheFor, cacheHeaders, rawReply, type Answer, type On, type PageAnswer, type PageRequest } from "./answers.js";
 import * as demo from "./demo.js";
-import { isJsonType, originOf, rowId } from "./input.js";
-import { dateFormat, viewerOf, type Viewer } from "./model.js";
+import { isJsonType, originOf } from "./input.js";
+import { viewerOf, type Viewer } from "./model.js";
+import type { Io } from "./ports.js";
 import * as store from "./store.js";
-import { layout, type Html, type Page } from "./views/layout.js";
-import { message } from "./views/public.js";
-import { identity, type Identity } from "./whisk.js";
-
-export const timeZone = process.env.TIME_ZONE || "America/New_York";
-export const showDate = dateFormat(timeZone);
+import { layout } from "./views/layout.js";
+import { identity, type Identity } from "./whiskRules.js";
 
 export const who = (c: Context): Identity => demo.guest(c) ?? identity((n) => c.req.header(n));
 export const viewer = (c: Context): Viewer => viewerOf(who(c));
@@ -32,28 +30,50 @@ export const assets = {
   editor: `/assets/editor.js?v=${files["editor.js"].hash}`,
 };
 
-type RenderOpts = Partial<Pick<Page, "description" | "canonical" | "wide" | "search" | "noindex">> & { status?: 200 | 400 | 403 | 404 };
-
-export const render = async (c: Context, title: string, body: Html, opts: RenderOpts = {}) => {
-  const v = viewer(c);
-  c.header("Cache-Control", v.team || demo.on ? "private, no-store" : "public, max-age=60");
-  return c.html(
-    layout({ s: await store.settings(), v, title, body, here: c.req.path, assets, banner: demo.banner(c), ...opts }),
-    opts.status ?? 200,
-  );
-};
-
-export const notFound = (c: Context) => render(c, "Not found", message("Page not found", { href: "/", label: "Back to help" }), { status: 404, noindex: true });
-
 export const origin = (c: Context) => {
   const host = c.req.header("host") ?? new URL(c.req.url).host;
   return originOf(host, c.req.header("x-forwarded-proto"));
 };
 
-export const form = async (c: Context): Promise<Readonly<Record<string, unknown>>> => {
+const render = async (c: Context, { title, body, opts }: PageAnswer) => {
+  const v = viewer(c);
+  c.header("Cache-Control", cacheFor(v.team || demo.on, 60));
+  return c.html(layout({ s: await store.settings(), v, title, body, here: c.req.path, assets, banner: demo.banner(c), ...opts }), opts?.status ?? 200);
+};
+
+export const send = async (c: Context, answer: Answer) => {
+  if (answer.body) return render(c, answer);
+  if (answer.to) return c.redirect(answer.to, answer.status);
+  if (answer.json) return c.json(answer.json, answer.status, cacheHeaders(answer.cache));
+  const raw = rawReply(answer);
+  return c.newResponse(raw.body, raw.status, raw.headers);
+};
+
+const form = async (c: Context): Promise<Readonly<Record<string, unknown>>> => {
   const json = isJsonType(c.req.header("content-type") ?? "");
   if (json) return ((await c.req.json().catch(() => ({}))) ?? {}) as Record<string, unknown>;
   return (await c.req.parseBody()) as Record<string, unknown>;
 };
 
-export const idParam = (c: Context, name = "id") => rowId(c.req.param(name));
+const requestOf = (c: Context): PageRequest => ({
+  v: viewer(c),
+  who: who(c),
+  method: c.req.method,
+  path: c.req.path,
+  accept: c.req.header("accept"),
+  origin: origin(c),
+  param: (name) => c.req.param(name),
+  query: (name) => c.req.query(name),
+  form: () => form(c),
+});
+
+export const serving = (io: Io): On => ({
+  page: (handler) => async (c) => send(c, await handler(io, requestOf(c))),
+  guard:
+    (check): MiddlewareHandler =>
+    async (c, next) => {
+      const answer = check(requestOf(c));
+      if (answer) return send(c, answer);
+      await next();
+    },
+});
