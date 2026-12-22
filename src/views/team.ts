@@ -1,5 +1,5 @@
 import { html, raw } from "hono/html";
-import { helpfulPercent, plural, type Article, type Category, type Errors, type Settings } from "../model.js";
+import { helpfulPercent, plural, type ArticleFilterName, type Article, type Category, type Errors, type Settings } from "../model.js";
 import type { ApiKey, CategoryWithCount, Insights, Message, TeamArticle } from "../store.js";
 import { categoryIcons, icon } from "./icons.js";
 import { notice } from "./layout.js";
@@ -29,7 +29,7 @@ const statusPill = (a: Pick<TeamArticle, "status" | "visibility">) => html`
   <span class="pill ${a.status}">${a.status === "published" ? "Live" : "Draft"}</span>
   ${a.visibility === "team" ? html`<span class="pill team">${icon("lock", 11)} Team</span>` : ""}`;
 
-export type Filter = "all" | "published" | "draft" | "team";
+export type Filter = ArticleFilterName;
 
 export const articles = (p: Readonly<{ list: readonly TeamArticle[]; filter: Filter; q: string; counts: Readonly<Record<Filter, number>>; ok?: string; when: (d: Date) => string }>) => html`
 <div class="wrap team-page">

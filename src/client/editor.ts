@@ -1,3 +1,4 @@
+//purity:shell
 import { Editor, Node as TipNode } from "@tiptap/core";
 import { Image } from "@tiptap/extension-image";
 import { TableKit } from "@tiptap/extension-table";
@@ -6,6 +7,7 @@ import { DOMParser as SchemaParser } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 import { render } from "../markdown.js";
 import { calloutKinds, toMarkdown, type CalloutKind, type Node } from "../richtext.js";
+import { altOf, calloutStep, headingStep, isShortcut, linkKey } from "./decide.js";
 
 export type Hooks = Readonly<{ changed: () => void; upload: (file: File) => Promise<string>; toast: (text: string) => void }>;
 
@@ -44,7 +46,7 @@ const htmlOf = (markdown: string) => {
   doc.querySelectorAll("aside.callout").forEach((aside) => {
     aside.querySelector(".callout-title")?.remove();
     const body = doc.createElement("div");
-    body.className = "callout-body";
+    body.setAttribute("class", "callout-body");
     body.append(...Array.from(aside.childNodes));
     aside.append(body);
   });
@@ -89,19 +91,20 @@ export const mount = (form: HTMLFormElement, hooks: Hooks) => {
     on("steps", editor.isActive("orderedList"));
     on("callout", editor.isActive("callout"));
     on("table", editor.isActive("table"));
-    tableTools.hidden = inSource() || !editor.isActive("table");
+    tableTools.toggleAttribute("hidden", inSource() || !editor.isActive("table"));
   };
 
   const openLink = () => {
-    if (inSource()) return;
+    const raw = inSource();
+    if (raw) return;
     editor.chain().focus().extendMarkRange("link").run();
     linkInput.value = (editor.getAttributes("link").href as string | undefined) ?? "";
-    linkField.hidden = false;
+    linkField.toggleAttribute("hidden", false);
     linkInput.focus();
     linkInput.select();
   };
   const closeLink = (apply: boolean) => {
-    linkField.hidden = true;
+    linkField.toggleAttribute("hidden", true);
     editor.view.focus();
     const href = linkInput.value.trim();
     const chain = editor.chain().focus().extendMarkRange("link");
@@ -109,39 +112,48 @@ export const mount = (form: HTMLFormElement, hooks: Hooks) => {
     editor.chain().focus().setTextSelection(editor.state.selection.to).unsetMark("link").run();
   };
   linkInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") (e.preventDefault(), closeLink(true));
-    if (e.key === "Escape") (e.preventDefault(), closeLink(false));
+    const pressed = linkKey(e.key);
+    if (pressed) (e.preventDefault(), closeLink(pressed === "apply"));
   });
   linkInput.addEventListener("blur", () => !linkField.hidden && closeLink(true));
 
+  const chain = () => editor.chain().focus();
+
   const callout = () => {
-    if (!editor.isActive("callout")) return editor.chain().focus().wrapIn("callout", { kind: "tip" }).run();
-    const next = calloutKinds[calloutKinds.indexOf(editor.getAttributes("callout").kind as CalloutKind) + 1];
-    return next ? editor.chain().focus().updateAttributes("callout", { kind: next }).run() : editor.chain().focus().lift("callout").run();
+    const step = calloutStep(editor.isActive("callout"), editor.getAttributes("callout").kind);
+    const steps = {
+      wrap: () => chain().wrapIn("callout", { kind: "tip" }),
+      change: () => chain().updateAttributes("callout", { kind: step.kind }),
+      lift: () => chain().lift("callout"),
+    };
+    return steps[step.to]().run();
   };
 
-  const heading = () =>
-    editor.isActive("heading", { level: 2 })
-      ? editor.chain().focus().setHeading({ level: 3 }).run()
-      : editor.isActive("heading")
-        ? editor.chain().focus().setParagraph().run()
-        : editor.chain().focus().setHeading({ level: 2 }).run();
+  const heading = () => {
+    const step = headingStep(editor.isActive("heading", { level: 2 }), editor.isActive("heading"));
+    const steps = {
+      two: () => chain().setHeading({ level: 2 }),
+      three: () => chain().setHeading({ level: 3 }),
+      paragraph: () => chain().setParagraph(),
+    };
+    return steps[step]().run();
+  };
 
   const imageInput = $<HTMLInputElement>("[data-image-input]", form);
   imageInput?.addEventListener("change", async () => {
     const file = imageInput.files?.[0];
     imageInput.value = "";
     if (!file) return;
-    const alt = file.name.replace(/\.[a-z0-9]+$/i, "").replace(/[-_]+/g, " ");
+    const alt = altOf(file.name);
     const button = $<HTMLButtonElement>("[data-cmd=image]", toolbar);
-    button?.classList.add("busy");
+    button?.classList.toggle("busy", true);
     try {
       const id = await hooks.upload(file);
       editor.chain().focus().setImage({ src: `/.whisk/img/${id}?w=1200`, alt }).run();
     } catch (err) {
       hooks.toast((err as Error).message);
     } finally {
-      button?.classList.remove("busy");
+      button?.classList.toggle("busy", false);
     }
   });
 
@@ -149,15 +161,14 @@ export const mount = (form: HTMLFormElement, hooks: Hooks) => {
     const showing = form.classList.toggle("source");
     source.setAttribute("aria-pressed", String(showing));
     if (!showing) editor.commands.setContent(docOf(ta.value), { emitUpdate: false });
-    host.hidden = showing;
-    ta.hidden = !showing;
-    linkField.hidden = true;
-    $$<HTMLButtonElement>("[data-cmd]", toolbar).forEach((b) => (b.disabled = showing && b !== source));
+    host.toggleAttribute("hidden", showing);
+    ta.toggleAttribute("hidden", !showing);
+    linkField.toggleAttribute("hidden", true);
+    $$<HTMLButtonElement>("[data-cmd]", toolbar).forEach((b) => b.toggleAttribute("disabled", showing && b !== source));
     paint();
-    if (showing) {
-      ta.dispatchEvent(new Event("grow"));
-      ta.focus();
-    } else editor.commands.focus();
+    if (!showing) return editor.commands.focus();
+    ta.dispatchEvent(new Event("grow"));
+    ta.focus();
   };
 
   const commands: Readonly<Record<string, () => unknown>> = {
@@ -168,7 +179,10 @@ export const mount = (form: HTMLFormElement, hooks: Hooks) => {
     bullets: () => editor.chain().focus().toggleBulletList().run(),
     steps: () => editor.chain().focus().toggleOrderedList().run(),
     callout,
-    table: () => (editor.isActive("table") ? undefined : editor.chain().focus().insertTable({ rows: 3, cols: 2, withHeaderRow: true }).run()),
+    table: () => {
+      const inside = editor.isActive("table");
+      return inside ? undefined : chain().insertTable({ rows: 3, cols: 2, withHeaderRow: true }).run();
+    },
     row: () => editor.chain().focus().addRowAfter().run(),
     column: () => editor.chain().focus().addColumnAfter().run(),
     droptable: () => editor.chain().focus().deleteTable().run(),
@@ -176,20 +190,22 @@ export const mount = (form: HTMLFormElement, hooks: Hooks) => {
     source: toggleSource,
   };
   toolbar.addEventListener("mousedown", (e) => {
-    if ((e.target as HTMLElement).closest("button")) e.preventDefault();
+    const onButton = (e.target as HTMLElement).closest("button");
+    if (onButton) e.preventDefault();
   });
   toolbar.addEventListener("click", (e) => {
     const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-cmd]");
     if (b && !b.disabled) commands[b.dataset.cmd ?? ""]?.();
   });
   host.addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") (e.preventDefault(), openLink());
+    const linking = isShortcut(e, "k");
+    if (linking) (e.preventDefault(), openLink());
   });
 
   editor.commands.setContent(docOf(ta.value), { emitUpdate: false });
-  host.hidden = false;
-  ta.hidden = true;
-  form.classList.add("rich-on");
+  host.toggleAttribute("hidden", false);
+  ta.toggleAttribute("hidden", true);
+  form.classList.toggle("rich-on", true);
   paint();
   return editor;
 };

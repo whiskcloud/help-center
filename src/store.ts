@@ -1,7 +1,8 @@
+//purity:shell
 import { randomBytes } from "node:crypto";
 import { hashKey, isKeyShape, keyFromBytes, shownPrefix } from "./apirules.js";
 import { sql, type Sql } from "./db.js";
-import { markers, type Article, type ArticleCard, type ArticleInput, type Category, type CategoryInput, type Settings, type Viewer } from "./model.js";
+import { isPublished, looserQuery, markers, renames, type Article, type ArticleCard, type ArticleInput, type Category, type CategoryInput, type Settings, type Viewer } from "./model.js";
 
 export const settings = async (): Promise<Settings> => {
   const [s] = await sql<Settings[]>`select site_name, greeting, accent, logo_id, contact_email, contact_on from settings where id = 1`;
@@ -72,9 +73,11 @@ export const search = async (v: Viewer, all: string, any: string, text: string, 
   if (!all) return [];
   const exact = await ftsSearch(v, all, limit);
   if (exact.length) return exact;
-  const loose = any !== all ? await ftsSearch(v, any, limit) : [];
+  const looser = looserQuery(all, any);
+  const loose = looser ? await ftsSearch(v, looser, limit) : [];
   if (loose.length) return loose;
-  return (await hasTrigrams()) ? fuzzySearch(v, text, limit) : [];
+  const fuzzy = await hasTrigrams();
+  return fuzzy ? fuzzySearch(v, text, limit) : [];
 };
 
 export const logSearch = (query: string, results: number) => sql`insert into searches (query, results) values (${query}, ${results})`;
@@ -127,10 +130,11 @@ export const takenSlugs = async (exceptId: number): Promise<ReadonlySet<string>>
   );
 
 export const createArticle = async (a: ArticleInput, text: string, author: Viewer): Promise<number> => {
+  const published = isPublished(a.status);
   const [row] = await sql<{ id: number }[]>`
     insert into articles (category_id, slug, title, summary, body, body_text, status, visibility, author_id, author_name, published_at, position)
     values (${a.category_id}, ${a.slug}, ${a.title}, ${a.summary}, ${a.body}, ${text}, ${a.status}, ${a.visibility},
-            ${author.userId ?? null}, ${author.name}, ${a.status === "published" ? sql`now()` : null},
+            ${author.userId ?? null}, ${author.name}, ${published ? sql`now()` : null},
             coalesce((select max(position) + 1 from articles where category_id is not distinct from ${a.category_id}), 0))
     returning id`;
   return row.id;
@@ -140,7 +144,8 @@ export const updateArticle = (id: number, a: ArticleInput, text: string, editor:
   sql.begin(async (tx) => {
     const [old] = await tx<{ slug: string; category_id: number | null }[]>`select slug, category_id from articles where id = ${id} for update`;
     if (!old) return false;
-    if (old.slug !== a.slug) {
+    const renamed = renames(old, a);
+    if (renamed) {
       await tx`delete from slug_redirects where slug = ${a.slug}`;
       await tx`insert into slug_redirects (slug, article_id) values (${old.slug}, ${id}) on conflict (slug) do update set article_id = excluded.article_id`;
     }
@@ -158,7 +163,14 @@ export const updateArticle = (id: number, a: ArticleInput, text: string, editor:
 export const deleteArticle = (id: number) => sql`delete from articles where id = ${id}`;
 
 const reorder = (table: "articles" | "categories", ids: readonly number[]) =>
-  sql.begin((tx) => ids.map((id, i) => (table === "articles" ? tx`update articles set position = ${i} where id = ${id}` : tx`update categories set position = ${i} where id = ${id}`)));
+  sql.begin((tx) =>
+    ids.map((id, i) =>
+      ({
+        articles: () => tx`update articles set position = ${i} where id = ${id}`,
+        categories: () => tx`update categories set position = ${i} where id = ${id}`,
+      })[table](),
+    ),
+  );
 
 export const reorderArticles = (ids: readonly number[]) => reorder("articles", ids);
 export const reorderCategories = (ids: readonly number[]) => reorder("categories", ids);
@@ -230,13 +242,15 @@ export const createKey = async (label: string, by: string): Promise<string> => {
   return key;
 };
 
-export const keyFor = async (key: string): Promise<ApiKey | undefined> =>
-  isKeyShape(key)
+export const keyFor = async (key: string): Promise<ApiKey | undefined> => {
+  const shaped = isKeyShape(key);
+  return shaped
     ? (
         await sql<ApiKey[]>`update api_keys set last_used_at = now() where hash = ${hashKey(key)} and revoked_at is null
                             returning id, label, prefix, created_by, created_at, last_used_at, revoked_at`
       )[0]
     : undefined;
+};
 
 export const apiKeys = () =>
   sql<ApiKey[]>`select id, label, prefix, created_by, created_at, last_used_at, revoked_at from api_keys order by revoked_at nulls first, id desc limit 100`;

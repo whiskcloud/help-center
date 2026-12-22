@@ -1,9 +1,13 @@
+//purity:shell
 import type { Context, Hono } from "hono";
 import { html } from "hono/html";
-import { keyLabel } from "../apirules.js";
+import { keyLabel, sinceDay } from "../apirules.js";
 import * as demo from "../demo.js";
 import { render as markdown } from "../markdown.js";
-import { checkArticle, checkCategory, checkSettings, dailySeries, dayIn, move, uniqueSlug, type ArticleInput } from "../model.js";
+import { chosenStatus, moveDirection, shownMessages, uploadRequest } from "../input.js";
+import {
+  checkArticle, checkCategory, checkSettings, createdNotice, dailySeries, dayIn, dayLabel, move, relativeTime, teamList, uniqueSlug, updatedNotice, type ArticleInput,
+} from "../model.js";
 import * as store from "../store.js";
 import { categoryIcons } from "../views/icons.js";
 import type { Html } from "../views/layout.js";
@@ -26,14 +30,7 @@ const flash = (c: Context) => flashes[c.req.query("ok") ?? ""];
 const page = async (c: Context, section: views.Section, title: string, body: Html, status?: 200 | 400) =>
   render(c, title, html`${views.teamNav(section, await store.openMessages())}${body}`, { noindex: true, status });
 
-const relative = (d: Date) => {
-  const mins = Math.round((Date.now() - new Date(d).getTime()) / 60_000);
-  if (mins < 1) return "just now";
-  if (mins < 60) return `${mins} min ago`;
-  if (mins < 60 * 24) return `${Math.round(mins / 60)} h ago`;
-  if (mins < 60 * 24 * 7) return `${Math.round(mins / 1440)} d ago`;
-  return showDate(d);
-};
+const relative = (d: Date) => relativeTime(d, Date.now(), showDate);
 
 export const teamRoutes = (app: Hono) => {
   app.use("/team", gate);
@@ -43,17 +40,8 @@ export const teamRoutes = (app: Hono) => {
 
   app.get("/team/articles", async (c) => {
     const all = await store.teamArticles();
-    const filter = (["all", "published", "draft", "team"] as const).find((f) => f === c.req.query("filter")) ?? "all";
-    const q = (c.req.query("q") ?? "").trim().toLowerCase();
-    const pass: Record<views.Filter, (a: store.TeamArticle) => boolean> = {
-      all: () => true,
-      published: (a) => a.status === "published",
-      draft: (a) => a.status === "draft",
-      team: (a) => a.visibility === "team",
-    };
-    const counts = { all: all.length, published: all.filter(pass.published).length, draft: all.filter(pass.draft).length, team: all.filter(pass.team).length };
-    const list = all.filter(pass[filter]).filter((a) => !q || a.title.toLowerCase().includes(q) || (a.category ?? "").toLowerCase().includes(q));
-    return page(c, "articles", "Articles", views.articles({ list, filter, q, counts, ok: flash(c), when: relative }));
+    const shown = teamList(all, c.req.query("filter"), c.req.query("q"));
+    return page(c, "articles", "Articles", views.articles({ ...shown, ok: flash(c), when: relative }));
   });
 
   app.get("/team/articles/new", async (c) => {
@@ -63,23 +51,23 @@ export const teamRoutes = (app: Hono) => {
       c,
       "articles",
       "New article",
-      views.editor({ v: { title, slug: "", summary: "", body: "", category_id: cats[0]?.id ?? null, visibility: "public", status: "draft" }, cats, errors: {}, uploads: demo.mayUpload(), editorJs: assets.editor }),
+      views.editor({ v: { title, slug: "", summary: "", body: "", category_id: cats[0]?.id ?? null, visibility: "public", status: "draft" }, cats, errors: {}, uploads: demo.mayUpload, editorJs: assets.editor }),
     );
   });
 
   app.post("/team/articles", async (c) => {
     const [f, ids, cats] = await Promise.all([form(c), store.categoryIds(), store.categories(viewer(c))]);
     const checked = checkArticle(f, ids);
-    if (!checked.ok) return page(c, "articles", "New article", views.editor({ v: checked.value, cats, errors: checked.errors, uploads: demo.mayUpload(), editorJs: assets.editor }), 400);
+    if (!checked.ok) return page(c, "articles", "New article", views.editor({ v: checked.value, cats, errors: checked.errors, uploads: demo.mayUpload, editorJs: assets.editor }), 400);
     const a = { ...checked.value, slug: uniqueSlug(checked.value.slug, await store.takenSlugs(0)) };
     const id = await store.createArticle(a, markdown(a.body).text, viewer(c));
-    return c.redirect(`/team/articles/${id}?ok=${a.status === "published" ? "published" : "created"}`, 303);
+    return c.redirect(`/team/articles/${id}?ok=${createdNotice(a.status)}`, 303);
   });
 
   app.get("/team/articles/:id", async (c) => {
     const [a, cats] = await Promise.all([store.articleById(idParam(c)), store.categories(viewer(c))]);
     if (!a) return notFound(c);
-    return page(c, "articles", a.title, views.editor({ a, v: a, cats, errors: {}, ok: flash(c), uploads: demo.mayUpload(), editorJs: assets.editor }));
+    return page(c, "articles", a.title, views.editor({ a, v: a, cats, errors: {}, ok: flash(c), uploads: demo.mayUpload, editorJs: assets.editor }));
   });
 
   app.post("/team/articles/:id", async (c) => {
@@ -87,11 +75,10 @@ export const teamRoutes = (app: Hono) => {
     const [a, f, ids, cats] = await Promise.all([store.articleById(id), form(c), store.categoryIds(), store.categories(viewer(c))]);
     if (!a) return notFound(c);
     const checked = checkArticle(f, ids);
-    if (!checked.ok) return page(c, "articles", a.title, views.editor({ a, v: checked.value, cats, errors: checked.errors, uploads: demo.mayUpload(), editorJs: assets.editor }), 400);
+    if (!checked.ok) return page(c, "articles", a.title, views.editor({ a, v: checked.value, cats, errors: checked.errors, uploads: demo.mayUpload, editorJs: assets.editor }), 400);
     const next: ArticleInput = { ...checked.value, slug: uniqueSlug(checked.value.slug, await store.takenSlugs(id)) };
     await store.updateArticle(id, next, markdown(next.body).text, viewer(c));
-    const ok = next.status === "published" && a.status !== "published" ? "published" : "saved";
-    return c.redirect(`/team/articles/${id}?ok=${ok}`, 303);
+    return c.redirect(`/team/articles/${id}?ok=${updatedNotice(a.status, next.status)}`, 303);
   });
 
   app.post("/team/articles/:id/delete", async (c) => {
@@ -100,14 +87,12 @@ export const teamRoutes = (app: Hono) => {
   });
 
   app.post("/team/uploads", async (c) => {
-    if (!demo.mayUpload()) return c.json({ error: { code: "DEMO_NO_UPLOADS", message: "The demo doesn't take uploads.", fix: "Deploy your own copy to add images." } }, 403);
+    if (!demo.mayUpload) return c.json({ error: { code: "DEMO_NO_UPLOADS", message: "The demo doesn't take uploads.", fix: "Deploy your own copy to add images." } }, 403);
     const f = await form(c);
-    const type = typeof f.content_type === "string" ? f.content_type : "";
-    if (!/^image\/(png|jpeg|webp|gif|avif|heic|svg\+xml)$/.test(type))
-      return c.json({ error: { code: "NOT_AN_IMAGE", message: "Only images can be added here.", fix: "Choose a PNG, JPEG, WebP, GIF or SVG file." } }, 400);
-    const filename = (typeof f.filename === "string" ? f.filename : "image").replace(/[^\w.\- ]/g, "").slice(0, 100) || "image";
+    const wanted = uploadRequest(f);
+    if (!wanted) return c.json({ error: { code: "NOT_AN_IMAGE", message: "Only images can be added here.", fix: "Choose a PNG, JPEG, WebP, GIF or SVG file." } }, 400);
     try {
-      const up = await whiskApi<{ id: string; url: string; fields: Record<string, string> }>("/uploads", { filename, content_type: type, max_bytes: 20 * 1024 * 1024, visibility: "public" });
+      const up = await whiskApi<{ id: string; url: string; fields: Record<string, string> }>("/uploads", { ...wanted, max_bytes: 20 * 1024 * 1024, visibility: "public" });
       return c.json({ id: up.id, url: up.url, fields: up.fields });
     } catch (err) {
       log.error({ err: String(err) }, "upload not authorized");
@@ -138,7 +123,7 @@ export const teamRoutes = (app: Hono) => {
   app.post("/team/categories/:id/move", async (c) => {
     const f = await form(c);
     const ids = (await store.categories(viewer(c))).map((x) => x.id);
-    await store.reorderCategories(move(ids, idParam(c), f.dir === "down" ? "down" : "up"));
+    await store.reorderCategories(move(ids, idParam(c), moveDirection(f.dir)));
     return c.redirect("/team/categories", 303);
   });
 
@@ -148,7 +133,7 @@ export const teamRoutes = (app: Hono) => {
   });
 
   app.get("/team/messages", async (c) => {
-    const status = c.req.query("status") === "done" ? "done" : "open";
+    const status = shownMessages(c.req.query("status"));
     const [list, open] = await Promise.all([store.messages(status), store.openMessages()]);
     return page(c, "messages", "Messages", views.messages({ list, status, open, when: relative }));
   });
@@ -161,17 +146,16 @@ export const teamRoutes = (app: Hono) => {
 
   app.post("/team/messages/:id/status", async (c) => {
     const f = await form(c);
-    const status = f.status === "open" ? "open" : "done";
+    const status = chosenStatus(f.status);
     await store.setMessageStatus(idParam(c), status);
-    return c.redirect(status === "done" ? "/team/messages?ok=done" : `/team/messages/${idParam(c)}`, 303);
+    const next = { done: "/team/messages?ok=done", open: `/team/messages/${idParam(c)}` };
+    return c.redirect(next[status], 303);
   });
 
   app.get("/team/insights", async (c) => {
     const days = 30;
     const today = dayIn(new Date(), timeZone);
-    const since = new Date(Date.parse(`${today}T00:00:00Z`) - (days - 1) * 86_400_000).toISOString().slice(0, 10);
-    const [i, open] = await Promise.all([store.insights(days, since), store.openMessages()]);
-    const dayLabel = (d: string) => new Intl.DateTimeFormat("en-US", { day: "numeric", month: "short", timeZone: "UTC" }).format(new Date(`${d}T00:00:00Z`));
+    const [i, open] = await Promise.all([store.insights(days, sinceDay(today, days)), store.openMessages()]);
     return page(c, "insights", "Insights", views.insights({ i: { ...i, views: dailySeries(i.views, days, today) }, open, when: dayLabel, ago: relative }));
   });
 
@@ -184,7 +168,7 @@ export const teamRoutes = (app: Hono) => {
   };
 
   const settingsPage = async (c: Context, keys: views.KeysPanel, status?: 200 | 400) =>
-    page(c, "settings", "Settings", views.settings({ s: await store.settings(), errors: {}, ok: flash(c), uploads: demo.mayUpload(), keys }), status);
+    page(c, "settings", "Settings", views.settings({ s: await store.settings(), errors: {}, ok: flash(c), uploads: demo.mayUpload, keys }), status);
 
   app.get("/team/settings", async (c) => settingsPage(c, await keysPanel(c)));
 
@@ -205,8 +189,8 @@ export const teamRoutes = (app: Hono) => {
   app.post("/team/settings", async (c) => {
     const current = await store.settings();
     const checked = checkSettings(await form(c), current);
-    if (!checked.ok) return page(c, "settings", "Settings", views.settings({ s: checked.value, errors: checked.errors, uploads: demo.mayUpload(), keys: await keysPanel(c) }), 400);
-    await store.saveSettings(demo.on() ? { ...checked.value, contact_email: "", logo_id: current.logo_id } : checked.value);
+    if (!checked.ok) return page(c, "settings", "Settings", views.settings({ s: checked.value, errors: checked.errors, uploads: demo.mayUpload, keys: await keysPanel(c) }), 400);
+    await store.saveSettings(demo.on ? { ...checked.value, contact_email: "", logo_id: current.logo_id } : checked.value);
     return c.redirect("/team/settings?ok=saved", 303);
   });
 };
@@ -214,7 +198,7 @@ export const teamRoutes = (app: Hono) => {
 const gate = async (c: Context, next: () => Promise<void>) => {
   const v = viewer(c);
   if (v.editor) return next();
-  if (demo.on()) return render(c, "Look around", demo.landing(), { noindex: true });
+  if (demo.on) return render(c, "Look around", demo.landing(), { noindex: true });
   if (!v.team) return c.redirect(`/.whisk/login?return=${encodeURIComponent(c.req.path)}`);
   return render(c, "Not allowed", message("Editing is for the help-editors group"), { status: 403, noindex: true });
 };

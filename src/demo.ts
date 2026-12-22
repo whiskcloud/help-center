@@ -1,31 +1,22 @@
+//purity:shell
 import type { Context, Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { html } from "hono/html";
 import { sql } from "./db.js";
+import { guestIdentity } from "./model.js";
 import { seed } from "./seed.js";
 import { icon } from "./views/icons.js";
 import { inngest, log, type Identity } from "./whisk.js";
 
-export const on = () => process.env.DEMO === "1";
+export const on = process.env.DEMO === "1";
 
 const cookie = "guest";
 
-export const guest = (c: Context): Identity | undefined => {
-  if (!on() || getCookie(c, cookie) !== "1") return undefined;
-  if (c.req.header("x-whisk-audience") === "team") return undefined;
-  return {
-    audience: "team",
-    userId: "demo-guest",
-    email: "guest@example.com",
-    name: "Guest",
-    groups: ["help-editors"],
-    roles: ["member"],
-    requestId: c.req.header("x-whisk-request-id") ?? "",
-  };
-};
+export const guest = (c: Context): Identity | undefined =>
+  on ? guestIdentity(getCookie(c, cookie), c.req.header("x-whisk-audience"), c.req.header("x-whisk-request-id")) : undefined;
 
 export const banner = (c: Context) => {
-  if (!on()) return "";
+  if (!on) return "";
   const isGuest = !!guest(c);
   return html`<div class="demo-bar"><div class="wrap spread">
     <span>${icon("sparkle", 16)} <b>Demo</b> <span class="muted">Resets every night</span></span>
@@ -44,7 +35,7 @@ export const landing = () => html`
 </div>`;
 
 export const routes = (app: Hono) => {
-  if (!on()) return;
+  if (!on) return;
   app.post("/demo/start", (c) => {
     setCookie(c, cookie, "1", { httpOnly: true, secure: true, sameSite: "Lax", path: "/", maxAge: 60 * 60 * 24 });
     return c.redirect("/team", 303);
@@ -55,8 +46,8 @@ export const routes = (app: Hono) => {
   });
 };
 
-export const mayEmail = () => !on();
-export const mayUpload = () => !on();
+export const mayEmail = !on;
+export const mayUpload = !on;
 
 export const reset = async () => {
   await sql.begin(async (tx) => {
@@ -69,7 +60,7 @@ export const reset = async () => {
 
 const resetStep = "reset";
 
-export const functions = on()
+export const functions = on
   ? [
       inngest.createFunction(
         { id: "demo-reset", triggers: [{ cron: "TZ=America/New_York 0 3 * * *" }], retries: 2 },

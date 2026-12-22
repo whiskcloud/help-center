@@ -1,3 +1,4 @@
+//purity:shell
 import { build } from "esbuild";
 import { cp } from "node:fs/promises";
 

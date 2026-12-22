@@ -1,3 +1,4 @@
+import type { TeamArticle } from "./store.js";
 import type { Identity } from "./whisk.js";
 
 export type Settings = Readonly<{
@@ -51,6 +52,63 @@ export const viewerOf = (id: Identity): Viewer => {
 
 export const mayRead = (a: Pick<Article, "status" | "visibility">, v: Viewer) =>
   (a.status === "published" || v.editor) && (a.visibility === "public" || v.team);
+
+export const readableBy = <A extends Pick<Article, "status" | "visibility">>(v: Viewer, a: A | undefined): A | undefined => (a && mayRead(a, v) ? a : undefined);
+
+export const needsSignIn = (a: Pick<Article, "visibility">, v: Viewer) => a.visibility === "team" && !v.team;
+
+type Found = Article | Readonly<{ redirect: string }> | undefined;
+
+export const redirectOf = (found: Found) => (found && "redirect" in found ? found.redirect : undefined);
+export const articleOnly = (found: Found): Article | undefined => (found && !("redirect" in found) ? found : undefined);
+
+export const looserQuery = (all: string, any: string) => (any !== all ? any : undefined);
+
+export const groupByCategory = <A extends Pick<ArticleCard, "category_id">>(cards: readonly A[]): ReadonlyMap<number, readonly A[]> => {
+  const ids = [...new Set(cards.flatMap((a) => a.category_id ?? []))];
+  return new Map(ids.map((id) => [id, cards.filter((a) => a.category_id === id)]));
+};
+
+export const stockedCategory = <C extends Readonly<{ slug: string; articles: number }>>(cats: readonly C[], slug: string): C | undefined => {
+  const found = cats.find((x) => x.slug === slug);
+  return found && found.articles !== 0 ? found : undefined;
+};
+
+export const guestIdentity = (cookie: string | undefined, audience: string | undefined, requestId: string | undefined): Identity | undefined => {
+  if (cookie !== "1" || audience === "team") return undefined;
+  return {
+    audience: "team",
+    userId: "demo-guest",
+    email: "guest@example.com",
+    name: "Guest",
+    groups: ["help-editors"],
+    roles: ["member"],
+    requestId: requestId ?? "",
+  };
+};
+
+export type ArticleFilterName = "all" | "published" | "draft" | "team";
+
+const inFilter: Readonly<Record<ArticleFilterName, (a: TeamArticle) => boolean>> = {
+  all: () => true,
+  published: (a) => a.status === "published",
+  draft: (a) => a.status === "draft",
+  team: (a) => a.visibility === "team",
+};
+
+export const teamList = (all: readonly TeamArticle[], wanted: string | undefined, search: string | undefined) => {
+  const filter = (["all", "published", "draft", "team"] as const).find((f) => f === wanted) ?? "all";
+  const q = (search ?? "").trim().toLowerCase();
+  const counts = { all: all.length, published: all.filter(inFilter.published).length, draft: all.filter(inFilter.draft).length, team: all.filter(inFilter.team).length };
+  const list = all.filter(inFilter[filter]).filter((a) => !q || a.title.toLowerCase().includes(q) || (a.category ?? "").toLowerCase().includes(q));
+  return { list, filter, q, counts };
+};
+
+export const createdNotice = (status: Status) => (status === "published" ? "published" : "created");
+export const updatedNotice = (before: Status, after: Status) => (after === "published" && before !== "published" ? "published" : "saved");
+
+export const renames = (before: Pick<Article, "slug">, after: Pick<Article, "slug">) => before.slug !== after.slug;
+export const isPublished = (status: Status) => status === "published";
 
 export const slugify = (text: string) =>
   text
@@ -194,8 +252,8 @@ export const move = <T>(ids: readonly T[], id: T, dir: "up" | "down"): readonly 
 
 export const related = <A extends Pick<ArticleCard, "id" | "category_id" | "position" | "views">>(a: A, all: readonly A[], n = 3): readonly A[] => {
   const others = all.filter((x) => x.id !== a.id);
-  const same = others.filter((x) => x.category_id === a.category_id).sort((x, y) => x.position - y.position);
-  const rest = others.filter((x) => x.category_id !== a.category_id).sort((x, y) => y.views - x.views);
+  const same = others.filter((x) => x.category_id === a.category_id).toSorted((x, y) => x.position - y.position);
+  const rest = others.filter((x) => x.category_id !== a.category_id).toSorted((x, y) => y.views - x.views);
   return [...same, ...rest].slice(0, n);
 };
 
@@ -211,6 +269,17 @@ export const dailySeries = (rows: ReadonlyArray<{ day: string; n: number }>, day
 };
 
 export const normalizeQuery = (q: string) => searchTerms(q).join(" ");
+
+export const relativeTime = (d: Date, now: number, showDate: (d: Date) => string) => {
+  const mins = Math.round((now - new Date(d).getTime()) / 60_000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+  if (mins < 60 * 24) return `${Math.round(mins / 60)} h ago`;
+  if (mins < 60 * 24 * 7) return `${Math.round(mins / 1440)} d ago`;
+  return showDate(d);
+};
+
+export const dayLabel = (d: string) => new Intl.DateTimeFormat("en-US", { day: "numeric", month: "short", timeZone: "UTC" }).format(new Date(`${d}T00:00:00Z`));
 
 export const dateFormat = (timeZone: string) => {
   const f = new Intl.DateTimeFormat("en-US", { timeZone, day: "numeric", month: "short", year: "numeric" });

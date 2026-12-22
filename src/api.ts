@@ -1,10 +1,12 @@
+//purity:shell
 import { Hono, type Context } from "hono";
 import {
-  articleChange, articleFilterFrom, articleJson, bodyFrom, categoryChange, categoryJson, daysFrom, fail, feedbackFilterFrom, feedbackJson, keyFrom, matchesFilter, pageFrom,
-  pageOf, pageOfFetched, requestJson, requestStatusFrom, sinceDay, slugFor, type ApiFailure, type Result,
+  articleChange, articleFilterFrom, articleJson, articleList, categoryChange, categoryJson, daysFrom, feedbackFilterFrom, feedbackJson, insightsJson, keyFrom, keyRefusal,
+  numberRef, pageFrom, pageOf, pageOfFetched, readBody, requestJson, requestStatusFrom, sinceDay, slugFor, type ApiFailure, type Result,
 } from "./apirules.js";
 import { render as markdown } from "./markdown.js";
-import { dailySeries, dayIn, type Article, type Viewer } from "./model.js";
+import { rowId } from "./input.js";
+import { articleOnly, dayIn, redirectOf, type Article, type Viewer } from "./model.js";
 import * as store from "./store.js";
 import { categoryIcons } from "./views/icons.js";
 import { origin, timeZone } from "./web.js";
@@ -14,22 +16,11 @@ export const api = new Hono<Env>();
 
 const send = (c: Context, e: ApiFailure) => c.json({ error: { code: e.code, message: e.message, fix: e.fix } }, e.status);
 
-const using = <T>(c: Context, r: Result<T>, then: (v: T) => Response | Promise<Response>) => (r.ok ? then(r.value) : send(c, r.error));
+const whenOk = <T>(c: Context, r: Result<T>, then: (v: T) => Response | Promise<Response>) => (r.ok ? then(r.value) : send(c, r.error));
 
-const body = async (c: Context): Promise<Result<Readonly<Record<string, unknown>>>> => {
-  const text = await c.req.text();
-  if (!text.trim()) return { ok: true, value: {} };
-  try {
-    return bodyFrom(JSON.parse(text));
-  } catch {
-    return fail(400, "BODY_INVALID", "The body is not valid JSON.", 'Send Content-Type: application/json and a body like {"title": "…"}.');
-  }
-};
+const body = async (c: Context) => readBody(await c.req.text());
 
-const id = (c: Context, name = "id") => {
-  const n = Number(c.req.param(name));
-  return Number.isInteger(n) && n > 0 && n < 2 ** 31 ? n : 0;
-};
+const id = (c: Context, name = "id") => rowId(c.req.param(name));
 
 const actor = (c: Context<Env>): Viewer => ({ team: true, editor: true, name: `API key "${c.get("key").label}"` });
 
@@ -67,13 +58,7 @@ api.use("*", async (c, next) => {
   c.header("Cache-Control", "no-store");
   const raw = keyFrom({ authorization: c.req.header("authorization"), xApiKey: c.req.header("x-api-key"), token: c.req.query("token") });
   const key = raw ? await store.keyFor(raw) : undefined;
-  if (!key)
-    return send(c, {
-      status: 401,
-      code: raw ? "API_KEY_INVALID" : "API_KEY_REQUIRED",
-      message: raw ? "That API key is not one this help center knows, or it was turned off." : "This needs an API key.",
-      fix: "An editor makes a key under Team > Settings > API keys. Send it as Authorization: Bearer <key>.",
-    });
+  if (!key) return send(c, keyRefusal(raw));
   c.set("key", key);
   await next();
 });
@@ -81,10 +66,11 @@ api.use("*", async (c, next) => {
 const articleNotFound: ApiFailure = { status: 404, code: "ARTICLE_NOT_FOUND", message: "There is no article with that id or slug.", fix: "GET /api/v1/articles lists them." };
 
 const findArticle = async (ref: string): Promise<Article | undefined> => {
-  if (/^\d+$/.test(ref)) return Number(ref) < 2 ** 31 ? store.articleById(Number(ref)) : undefined;
+  const numbered = numberRef(ref);
+  if (numbered) return numbered.id === undefined ? undefined : store.articleById(numbered.id);
   const found = await store.articleBySlug(ref);
-  const final = found && "redirect" in found ? await store.articleBySlug(found.redirect) : found;
-  return final && !("redirect" in final) ? final : undefined;
+  const moved = redirectOf(found);
+  return articleOnly(moved ? await store.articleBySlug(moved) : found);
 };
 
 const editorView: Viewer = { team: true, editor: true, name: "API" };
@@ -98,19 +84,17 @@ const oneArticle = async (c: Context, articleId: number, status: 200 | 201 = 200
 };
 
 api.get("/articles", (c) =>
-  using(c, pageFrom(c.req.query()), (p) =>
-    using(c, articleFilterFrom(c.req.query()), async (f) => {
-      const all = (await store.teamArticles()).filter(matchesFilter(f));
-      const page = pageOf(all, p);
-      return c.json({ articles: page.items.map((a) => articleJson(a, origin(c), a.category)), count: all.length, next_offset: page.next_offset });
+  whenOk(c, pageFrom(c.req.query()), (p) =>
+    whenOk(c, articleFilterFrom(c.req.query()), async (f) => {
+      return c.json(articleList(await store.teamArticles(), f, p, origin(c)));
     }),
   ),
 );
 
 api.post("/articles", async (c) =>
-  using(c, await body(c), async (b) =>
-    using(c, articleChange(b, undefined, await store.categoryIds()), async ({ value, slugGiven }) =>
-      using(c, slugFor(value.slug, slugGiven, await store.takenSlugs(0), "article"), async (slug) => {
+  whenOk(c, await body(c), async (b) =>
+    whenOk(c, articleChange(b, undefined, await store.categoryIds()), async ({ value, slugGiven }) =>
+      whenOk(c, slugFor(value.slug, slugGiven, await store.takenSlugs(0), "article"), async (slug) => {
         const a = { ...value, slug };
         const newId = await store.createArticle(a, markdown(a.body).text, actor(c));
         return oneArticle(c, newId, 201);
@@ -127,9 +111,9 @@ api.get("/articles/:id", async (c) => {
 const save = async (c: Context<Env>, ref: string, change: (b: Readonly<Record<string, unknown>>) => Readonly<Record<string, unknown>>) => {
   const a = await findArticle(ref);
   if (!a) return send(c, articleNotFound);
-  return using(c, await body(c), async (b) =>
-    using(c, articleChange(change(b), a, await store.categoryIds()), async ({ value, slugGiven }) =>
-      using(c, slugFor(value.slug, slugGiven && value.slug !== a.slug, await store.takenSlugs(a.id), "article"), async (slug) => {
+  return whenOk(c, await body(c), async (b) =>
+    whenOk(c, articleChange(change(b), a, await store.categoryIds()), async ({ value, slugGiven }) =>
+      whenOk(c, slugFor(value.slug, slugGiven && value.slug !== a.slug, await store.takenSlugs(a.id), "article"), async (slug) => {
         const next = { ...value, slug };
         await store.updateArticle(a.id, next, markdown(next.body).text, actor(c));
         return oneArticle(c, a.id);
@@ -156,7 +140,7 @@ const findCategory = async (categoryId: number) => (await store.categories(edito
 const oneCategory = async (c: Context, categoryId: number, status: 200 | 201 = 200) => c.json({ category: categoryJson((await findCategory(categoryId))!, origin(c)) }, status);
 
 api.get("/categories", (c) =>
-  using(c, pageFrom(c.req.query()), async (p) => {
+  whenOk(c, pageFrom(c.req.query()), async (p) => {
     const all = await store.categories(editorView);
     const page = pageOf(all, p);
     return c.json({ categories: page.items.map((x) => categoryJson(x, origin(c))), count: all.length, next_offset: page.next_offset });
@@ -164,9 +148,9 @@ api.get("/categories", (c) =>
 );
 
 api.post("/categories", async (c) =>
-  using(c, await body(c), (b) =>
-    using(c, categoryChange(b, undefined, categoryIcons), async ({ value, slugGiven }) =>
-      using(c, slugFor(value.slug, slugGiven, await store.categorySlugs(0), "category"), async (slug) => oneCategory(c, await store.createCategory({ ...value, slug }), 201)),
+  whenOk(c, await body(c), (b) =>
+    whenOk(c, categoryChange(b, undefined, categoryIcons), async ({ value, slugGiven }) =>
+      whenOk(c, slugFor(value.slug, slugGiven, await store.categorySlugs(0), "category"), async (slug) => oneCategory(c, await store.createCategory({ ...value, slug }), 201)),
     ),
   ),
 );
@@ -179,9 +163,9 @@ api.get("/categories/:id", async (c) => {
 api.patch("/categories/:id", async (c) => {
   const cat = await findCategory(id(c));
   if (!cat) return send(c, categoryNotFound);
-  return using(c, await body(c), (b) =>
-    using(c, categoryChange(b, cat, categoryIcons), async ({ value, slugGiven }) =>
-      using(c, slugFor(value.slug, slugGiven && value.slug !== cat.slug, await store.categorySlugs(cat.id), "category"), async (slug) => {
+  return whenOk(c, await body(c), (b) =>
+    whenOk(c, categoryChange(b, cat, categoryIcons), async ({ value, slugGiven }) =>
+      whenOk(c, slugFor(value.slug, slugGiven && value.slug !== cat.slug, await store.categorySlugs(cat.id), "category"), async (slug) => {
         await store.updateCategory(cat.id, { ...value, slug });
         return oneCategory(c, cat.id);
       }),
@@ -199,8 +183,8 @@ api.delete("/categories/:id", async (c) => {
 const requestNotFound: ApiFailure = { status: 404, code: "REQUEST_NOT_FOUND", message: "There is no contact request with that id.", fix: "GET /api/v1/requests lists them." };
 
 api.get("/requests", (c) =>
-  using(c, pageFrom(c.req.query()), (p) =>
-    using(c, requestStatusFrom(c.req.query("status"), "query"), async (status) => {
+  whenOk(c, pageFrom(c.req.query()), (p) =>
+    whenOk(c, requestStatusFrom(c.req.query("status"), "query"), async (status) => {
       const page = pageOfFetched(await store.messagesPage(status, p.limit, p.offset), p);
       return c.json({ requests: page.items.map(requestJson), open: await store.openMessages(), next_offset: page.next_offset });
     }),
@@ -215,8 +199,8 @@ api.get("/requests/:id", async (c) => {
 api.patch("/requests/:id", async (c) => {
   const m = await store.message(id(c));
   if (!m) return send(c, requestNotFound);
-  return using(c, await body(c), (b) =>
-    using(c, requestStatusFrom(b.status, "body"), async (status) => {
+  return whenOk(c, await body(c), (b) =>
+    whenOk(c, requestStatusFrom(b.status, "body"), async (status) => {
       await store.setMessageStatus(m.id, status!);
       return c.json({ request: requestJson((await store.message(m.id))!) });
     }),
@@ -224,8 +208,8 @@ api.patch("/requests/:id", async (c) => {
 });
 
 api.get("/feedback", (c) =>
-  using(c, pageFrom(c.req.query()), (p) =>
-    using(c, feedbackFilterFrom(c.req.query()), async (f) => {
+  whenOk(c, pageFrom(c.req.query()), (p) =>
+    whenOk(c, feedbackFilterFrom(c.req.query()), async (f) => {
       const page = pageOfFetched(await store.feedbackPage(f, p.limit, p.offset), p);
       return c.json({ feedback: page.items.map(feedbackJson), next_offset: page.next_offset });
     }),
@@ -233,18 +217,9 @@ api.get("/feedback", (c) =>
 );
 
 api.get("/insights", (c) =>
-  using(c, daysFrom(c.req.query("days")), async (days) => {
+  whenOk(c, daysFrom(c.req.query("days")), async (days) => {
     const today = dayIn(new Date(), timeZone);
-    const i = await store.insights(days, sinceDay(today, days));
-    return c.json({
-      days,
-      searches: i.searches,
-      top_searches: i.top.map((s) => ({ query: s.query, count: s.n, results: s.results })),
-      no_result_searches: i.empty.map((s) => ({ query: s.query, count: s.n })),
-      votes: i.votes,
-      top_articles: i.articles.map((a) => ({ id: a.id, slug: a.slug, title: a.title, views: a.views, helpful_yes: a.yes, helpful_no: a.no })),
-      views: dailySeries(i.views, days, today).map((d) => ({ date: d.day, views: d.n })),
-    });
+    return c.json(insightsJson(await store.insights(days, sinceDay(today, days)), days, today));
   }),
 );
 

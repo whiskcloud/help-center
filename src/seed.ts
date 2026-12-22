@@ -1,3 +1,4 @@
+//purity:shell
 import type { Sql } from "postgres";
 import { render } from "./markdown.js";
 
@@ -512,7 +513,7 @@ const comments: ReadonlyArray<readonly [string, boolean, string]> = [
 
 export const seed = async (sql: Sql, opts: { activity?: boolean } = {}): Promise<boolean> => {
   const [{ n }] = await sql<{ n: number }[]>`select count(*)::int as n from categories`;
-  if (n > 0) return false;
+  if (n) return false;
   await sql.begin(async (tx) => {
     await tx`update settings set site_name = 'Summit Supply', greeting = 'How can we help?', contact_on = true where id = 1`;
     for (const [ci, c] of categories.entries()) {

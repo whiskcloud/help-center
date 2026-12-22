@@ -14,7 +14,6 @@ const escapeLineStart = (line: string) =>
   line.replace(/^(\s*)(#{1,6}(?=\s|$)|>|[-+*](?=\s)|\d+(?=[.)]\s)|-{3,}|={3,})/, (_, sp: string, m: string) => `${sp}${/^\d/.test(m) ? `${m}\\` : `\\${m}`}`);
 
 const order = ["link", "bold", "italic", "strike", "code"];
-const known = (m: Mark) => order.includes(m.type);
 const sameMark = (a: Mark, b: Mark) => a.type === b.type && (a.type !== "link" || attr(a, "href") === attr(b, "href"));
 const opener = (m: Mark) => (m.type === "link" ? "[" : m.type === "bold" ? "**" : m.type === "italic" ? "_" : m.type === "strike" ? "~~" : "`");
 const closer = (m: Mark) => {
@@ -38,7 +37,7 @@ export const inline = (all: readonly Node[]): string => {
   const nodes = all.map(bareLinks);
   type State = Readonly<{ out: string; open: readonly Mark[]; pending: string }>;
   const closeTo = (s: State, keep: number): State => ({
-    out: s.out + s.open.slice(keep).reverse().map(closer).join("") + s.pending,
+    out: s.open.slice(keep).reduceRight((out, m) => out + closer(m), s.out) + s.pending,
     open: s.open.slice(0, keep),
     pending: "",
   });
@@ -48,7 +47,7 @@ export const inline = (all: readonly Node[]): string => {
       return { ...closed, out: closed.out + (n.type === "image" ? image(n) : "\\\n") };
     }
     if (n.type !== "text" || !n.text) return s;
-    const want = (n.marks ?? []).filter(known).sort((a, b) => order.indexOf(a.type) - order.indexOf(b.type));
+    const want = order.flatMap((type) => (n.marks ?? []).filter((m) => m.type === type));
     const isCode = want.some((m) => m.type === "code");
     const marks = want.filter((m) => m.type !== "code");
     const common = s.open.findIndex((m, i) => !marks[i] || !sameMark(m, marks[i]));

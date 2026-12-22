@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { checkArticle, checkCategory, uniqueSlug, type ArticleInput, type CategoryInput, type Status, type Visibility } from "./model.js";
+import { checkArticle, checkCategory, dailySeries, uniqueSlug, type ArticleInput, type CategoryInput, type Status, type Visibility } from "./model.js";
+import type { Insights, TeamArticle } from "./store.js";
 
 export type ApiFailure = Readonly<{ status: 400 | 401 | 403 | 404 | 409 | 422; code: string; message: string; fix: string }>;
 export type Result<T> = Readonly<{ ok: true; value: T } | { ok: false; error: ApiFailure }>;
@@ -50,6 +51,25 @@ export const bodyFrom = (parsed: unknown): Result<Body> =>
   parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
     ? ok(parsed as Body)
     : fail(400, "BODY_INVALID", "The body is not a JSON object.", 'Send Content-Type: application/json and a body like {"title": "…"}.');
+
+export const readBody = (text: string): Result<Body> => {
+  if (!text.trim()) return ok({});
+  try {
+    return bodyFrom(JSON.parse(text));
+  } catch {
+    return fail(400, "BODY_INVALID", "The body is not valid JSON.", 'Send Content-Type: application/json and a body like {"title": "…"}.');
+  }
+};
+
+export const keyRefusal = (raw: string | undefined): ApiFailure => ({
+  status: 401,
+  code: raw ? "API_KEY_INVALID" : "API_KEY_REQUIRED",
+  message: raw ? "That API key is not one this help center knows, or it was turned off." : "This needs an API key.",
+  fix: "An editor makes a key under Team > Settings > API keys. Send it as Authorization: Bearer <key>.",
+});
+
+export const numberRef = (ref: string): Readonly<{ id: number | undefined }> | undefined =>
+  /^\d+$/.test(ref) ? { id: Number(ref) < 2 ** 31 ? Number(ref) : undefined } : undefined;
 
 const isText = (v: unknown) => v === undefined || typeof v === "string";
 
@@ -231,4 +251,20 @@ export const feedbackJson = (f: Readonly<{ id: number; article_id: number; slug:
   value: f.helpful ? 1 : -1,
   comment: f.comment,
   created_at: f.created_at,
+});
+
+export const articleList = (all: readonly TeamArticle[], f: ArticleFilter, p: Page, origin: string) => {
+  const matching = all.filter(matchesFilter(f));
+  const page = pageOf(matching, p);
+  return { articles: page.items.map((a) => articleJson(a, origin, a.category)), count: matching.length, next_offset: page.next_offset };
+};
+
+export const insightsJson = (i: Insights, days: number, today: string) => ({
+  days,
+  searches: i.searches,
+  top_searches: i.top.map((s) => ({ query: s.query, count: s.n, results: s.results })),
+  no_result_searches: i.empty.map((s) => ({ query: s.query, count: s.n })),
+  votes: i.votes,
+  top_articles: i.articles.map((a) => ({ id: a.id, slug: a.slug, title: a.title, views: a.views, helpful_yes: a.yes, helpful_no: a.no })),
+  views: dailySeries(i.views, days, today).map((d) => ({ date: d.day, views: d.n })),
 });

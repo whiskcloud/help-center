@@ -1,3 +1,4 @@
+//purity:shell
 import { serve as nodeServe } from "@hono/node-server";
 import { Hono } from "hono";
 import { serve as inngestServe } from "inngest/hono";
@@ -6,8 +7,10 @@ import { api } from "./api.js";
 import { sql } from "./db.js";
 import * as demo from "./demo.js";
 import { functions } from "./functions.js";
+import { asFile, isApiPath, wantsJsonError } from "./input.js";
 import { publicRoutes } from "./routes/public.js";
 import { teamRoutes } from "./routes/team.js";
+import { crashPage } from "./views/crash.js";
 import { files, notFound, who } from "./web.js";
 import { devStub, env, inngest, log } from "./whisk.js";
 
@@ -40,19 +43,20 @@ app.get("/assets/*", (c) => {
   const f = files[c.req.path.slice("/assets/".length)];
   if (!f) return c.notFound();
   c.header("Cache-Control", "public, max-age=31536000, immutable");
-  return c.body(new Uint8Array(f.body), 200, { "content-type": types[c.req.path.split(".").pop() ?? ""] ?? "application/octet-stream" });
+  return c.body(new Uint8Array(f.body), 200, { "content-type": types[c.req.path.split(".").at(-1) ?? ""] ?? "application/octet-stream" });
 });
 
 const inngestHandler = inngestServe({ client: inngest, functions });
 app.on(["GET", "POST", "PUT"], "/.whisk/inngest", (c) => inngestHandler(c));
 
-if (devStub()) {
+const localStorage = devStub();
+if (localStorage) {
   const dir = "/tmp/help-centre-dev-storage";
   await mkdir(dir, { recursive: true });
   const name = (id: string) => `${dir}/${id.replace(/[^A-Za-z0-9_-]/g, "")}`;
   app.post("/.dev/storage/:id", async (c) => {
-    const file = (await c.req.parseBody()).file;
-    if (!(file instanceof File)) return c.text("no file", 400);
+    const file = asFile((await c.req.parseBody()).file);
+    if (!file) return c.text("no file", 400);
     await writeFile(name(c.req.param("id")), new Uint8Array(await file.arrayBuffer()));
     return c.body(null, 204);
   });
@@ -67,22 +71,20 @@ app.route("/api/v1", api);
 publicRoutes(app);
 teamRoutes(app);
 
-app.notFound((c) =>
-  c.req.path.startsWith("/api/")
+app.notFound((c) => {
+  const api = isApiPath(c.req.path);
+  return api
     ? c.json({ error: { code: "NOT_FOUND", message: "There is no such API endpoint.", fix: "GET /api/v1 lists the endpoints; /llms.txt says what this site offers." } }, 404)
-    : notFound(c),
-);
+    : notFound(c);
+});
 
 app.onError(async (err, c) => {
   log.error({ request_id: who(c).requestId, err: err.message, stack: err.stack }, "unhandled error");
   if (process.env.SENTRY_DSN) (await import("@sentry/node")).captureException(err);
   const ref = who(c).requestId.replace(/[^A-Za-z0-9_-]/g, "") || "none";
-  if (c.req.path.startsWith("/api/") || c.req.header("accept")?.includes("application/json"))
-    return c.json({ error: { code: "INTERNAL", message: "Something went wrong.", fix: `Try again. If it keeps happening, quote ${ref}.` } }, 500);
-  return c.html(
-    `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>Something went wrong</title><body style="font-family:system-ui;max-width:36rem;margin:4rem auto;padding:0 1rem"><h1>Something went wrong</h1><p>Try again in a moment. Reference: ${ref}</p><p><a href="/">Back to help</a></p></body>`,
-    500,
-  );
+  const json = wantsJsonError(c.req.path, c.req.header("accept"));
+  if (json) return c.json({ error: { code: "INTERNAL", message: "Something went wrong.", fix: `Try again. If it keeps happening, quote ${ref}.` } }, 500);
+  return c.html(crashPage(ref), 500);
 });
 
 const server = nodeServe({ fetch: app.fetch, port: Number(env("PORT", "8080")), hostname: "0.0.0.0" }, (info) => log.info({ port: info.port }, "listening"));

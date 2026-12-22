@@ -1,6 +1,8 @@
+//purity:shell
 import { randomBytes } from "node:crypto";
 import { Inngest } from "inngest";
 import pino from "pino";
+import { devRoute } from "./input.js";
 
 export const env = (name: string, fallback?: string): string => {
   const v = process.env[name] ?? fallback;
@@ -36,10 +38,20 @@ const appApi = (path: string) => env("WHISK_QUEUE_URL").replace(/\/events$/, "")
 
 export type ApiError = { code: string; message: string; fix?: string };
 
+class WhiskError extends Error {
+  constructor(
+    message: string,
+    readonly api: ApiError | undefined,
+  ) {
+    super(message);
+  }
+}
+
 const deadline = (ms: number) => AbortSignal.timeout(ms);
 
 export const whiskApi = async <T>(path: string, body?: unknown, method = body === undefined ? "GET" : "POST"): Promise<T> => {
-  if (devStub()) return (await devApi(path, body, method)) as T;
+  const local = devStub();
+  if (local) return (await devApi(path, body, method)) as T;
   const res = await fetch(appApi(path), {
     method,
     headers: { "content-type": "application/json", authorization: `Bearer ${env("WHISK_SERVICE_TOKEN")}` },
@@ -47,7 +59,7 @@ export const whiskApi = async <T>(path: string, body?: unknown, method = body ==
     signal: deadline(15_000),
   });
   const json = (await res.json().catch(() => ({}))) as { error?: ApiError };
-  if (!res.ok) throw Object.assign(new Error(json.error?.message ?? `Whisk API ${res.status}`), { api: json.error });
+  if (!res.ok) throw new WhiskError(json.error?.message ?? `Whisk API ${res.status}`, json.error);
   return json as T;
 };
 
@@ -78,13 +90,18 @@ const devBase = () => process.env.WHISK_PUBLIC_URL ?? "";
 
 const devApi = async (path: string, body: unknown, method: string): Promise<unknown> => {
   const b = (body ?? {}) as Record<string, unknown>;
-  if (path === "/uploads" && method === "POST") {
-    const id = `up${randomBytes(8).toString("hex")}`;
-    return { id, url: `${devBase()}/.dev/storage/${id}`, fields: { key: id } };
-  }
-  if (path === "/email/send") {
-    log.info({ to: b.to, subject: b.subject }, "dev: email not sent");
-    return { id: "dev" };
-  }
-  throw Object.assign(new Error(`No local stand-in for ${method} ${path}`), { api: { code: "DEV_STUB", message: "Not available locally." } });
+  const standIns = {
+    upload: () => {
+      const id = `up${randomBytes(8).toString("hex")}`;
+      return { id, url: `${devBase()}/.dev/storage/${id}`, fields: { key: id } };
+    },
+    email: () => {
+      log.info({ to: b.to, subject: b.subject }, "dev: email not sent");
+      return { id: "dev" };
+    },
+    none: () => {
+      throw new WhiskError(`No local stand-in for ${method} ${path}`, { code: "DEV_STUB", message: "Not available locally." });
+    },
+  };
+  return standIns[devRoute(path, method)]();
 };

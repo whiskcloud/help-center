@@ -118,6 +118,7 @@ loads a visual editor built on Tiptap. Search is Postgres full-text search with 
 
 ```
 src/model.ts         pure rules: who may read and edit, slugs, form checks, search terms, insights
+src/input.ts         what a request's headers and fields mean, as pure functions
 src/markdown.ts      Markdown to safe HTML, its contents and plain text; the editor reads articles with it
 src/richtext.ts      the editor's document back to Markdown
 src/store.ts         one small query per function
@@ -125,7 +126,8 @@ src/routes/          public pages and the public search API, team screens
 src/api.ts           /api/v1, the team's API with keys from Settings
 src/apirules.ts      the API's pure rules: keys, paging, reading bodies, JSON shapes
 src/views/           layout, public pages, team screens, icons
-src/client/          browser script, the visual editor, styles and the Figtree font
+src/client/          browser script, the visual editor, styles and the Figtree font; decide.ts holds
+                     what the two scripts decide, as pure functions
 src/functions.ts     emails each new message to the team (Inngest)
 src/demo.ts          the live demo's guest, banner and nightly reset; off unless DEMO=1
 migrations/          plain SQL, run in order by src/migrate.ts before each release
